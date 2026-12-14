@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
@@ -116,6 +116,37 @@ struct Target {
     /// El juego está adelante y no llegan sus imágenes (ya se avisó). Sigue entre sesiones: reiniciar no lo arregla
     /// enseguida, así que se reintenta cada vez más espaciado.
     hidden: Option<Hidden>,
+    /// Qué pasó al tomar las imágenes del juego con el hook de OBS porque no se lo veía en el monitor. Sigue entre
+    /// sesiones y vale mientras siga abierto ese juego.
+    by_hook: Option<ByHook>,
+}
+
+/// Tomar las imágenes del juego (con su PID) con el hook de OBS en vez del monitor.
+#[derive(Clone, Copy, PartialEq)]
+enum ByHook {
+    /// Anduvo: cada vez que el juego vuelve adelante se usa el hook enseguida, sin esperar a ver que en el monitor no
+    /// está (serían 5 s de escritorio en el clip después de cada Alt+Tab).
+    Works(u32),
+    /// No anduvo: con este juego se sigue como antes (reiniciar la captura y avisar) y se vuelve a probar en `retry_at`,
+    /// cada vez más espaciado (como el aviso de juego oculto).
+    Fails { pid: u32, retry_at: Instant, wait: Duration },
+}
+
+impl ByHook {
+    /// Con el juego `pid` se puede probar el hook ahora.
+    fn allows(by: Option<ByHook>, pid: u32) -> bool {
+        !matches!(by, Some(ByHook::Fails { pid: p, retry_at, .. }) if p == pid && Instant::now() < retry_at)
+    }
+
+    /// El hook no anduvo con el juego `pid`: se vuelve a probar en `HIDDEN_RETRY`, o el doble que la vez anterior.
+    fn failed(by: &mut Option<ByHook>, pid: u32) {
+        let wait = match *by {
+            Some(ByHook::Fails { pid: p, wait, .. }) if p == pid => (wait * 2).min(HIDDEN_RETRY_MAX),
+            _ => HIDDEN_RETRY,
+        };
+        log(&format!("se vuelve a probar el hook de OBS con este juego en {} s", wait.as_secs()));
+        *by = Some(ByHook::Fails { pid, retry_at: Instant::now() + wait, wait });
+    }
 }
 
 struct Hidden {
@@ -177,6 +208,19 @@ impl Why {
                 "{first} is in exclusive full screen, so Windows doesn't show it to Clippy and clips only have the desktop. Set {g}'s display mode to borderless or windowed fullscreen."
             ),
             Why::Unknown => format!("Windows isn't showing {g} to Clippy, so clips only have the desktop. Clippy keeps trying by itself."),
+        }
+    }
+}
+
+/// Pasa a tomar las imágenes del juego `pid` (de `window`) con el hook de OBS. Si no se puede, queda anotado y con este
+/// juego se sigue como antes. Devuelve si se pudo.
+fn follow(cap: &mut Capture, target: &mut Target, pid: u32, window: HWND, frame_dur: i64) -> bool {
+    match cap.follow(window, frame_dur) {
+        Ok(()) => true,
+        Err(e) => {
+            log(&format!("no se puede usar el hook de OBS ({e:#}): se sigue con el monitor"));
+            ByHook::failed(&mut target.by_hook, pid);
+            false
         }
     }
 }
@@ -575,16 +619,52 @@ fn session(
             // para siempre. Se empieza de nuevo, como al cambiar un ajuste de video. Si nunca anduvo, o ya se reinició y
             // sigue igual, Windows no le pasa el juego a Clippy: se avisa y se reintenta cada vez más espaciado, sin
             // perder el buffer en cada traba.
+            // Antes de todo eso se prueba tomar las imágenes con el hook de OBS (`hook.rs`): con resolución estirada y el
+            // monitor desactivado Windows manda el juego por un plano propio y Desktop Duplication ve el escritorio de
+            // atrás; y el hook lo ve aunque el juego haya pedido que no se capture su ventana. Si con el hook tampoco
+            // llegan, se vuelve al monitor y a lo de siempre.
             if front {
-                let since = *front_since.get_or_insert(now);
+                let mut since = *front_since.get_or_insert(now);
                 #[cfg(feature = "devtools")]
                 cap.log_rate(now);
-                if au.game.blocks_capture() {
+                if let (Some(p), true) = (au.game.pid(), cap.hook_failed()) {
+                    ByHook::failed(&mut target.by_hook, p);
+                }
+                let pid = au.game.pid();
+                let window = au.game.window();
+                let hookable = window.is_some() && pid.is_some_and(|p| ByHook::allows(target.by_hook, p));
+                // Ya se sabe que con este juego hace falta (o pidió que no se capture su ventana): enseguida.
+                let known = pid.is_some() && target.by_hook == pid.map(ByHook::Works);
+                if hookable && !cap.following() && (known || au.game.blocks_capture()) {
+                    log("el juego está adelante y en el monitor no se ve: se usa el hook de OBS");
+                    if follow(&mut cap, target, pid.unwrap(), window.unwrap(), frame_dur) {
+                        since = now;
+                        front_since = Some(now);
+                    }
+                }
+                if cap.flowing(now, since) {
+                    if let (true, Some(p)) = (cap.following(), pid) {
+                        if target.by_hook != Some(ByHook::Works(p)) {
+                            log(&format!("llegan imágenes de {}: con este juego se usa el hook", cap.describe()));
+                            target.by_hook = Some(ByHook::Works(p));
+                        }
+                    }
+                    unhide(target, notify, &format!("llegan imágenes del juego otra vez en {}", cap.describe()));
+                } else if let (Some(p), true) = (pid, cap.following() && cap.stalled(now, since).is_some()) {
+                    cap.unfollow("tampoco llegan imágenes del juego con el hook de OBS");
+                    ByHook::failed(&mut target.by_hook, p);
+                    front_since = Some(now);
+                } else if cap.following() {
+                    // Esperando la primera imagen del hook.
+                } else if hookable && cap.stalled(now, since).is_some() {
+                    log(&format!("el juego está adelante y no llegan sus imágenes de {}: se prueba el hook de OBS", cap.describe()));
+                    if follow(&mut cap, target, pid.unwrap(), window.unwrap(), frame_dur) {
+                        front_since = Some(now);
+                    }
+                } else if au.game.blocks_capture() {
                     if target.hidden.is_none() {
                         hide(target, notify, au.game.name(), Why::Blocked, &cap.describe());
                     }
-                } else if cap.flowing(now, since) {
-                    unhide(target, notify, &format!("llegan imágenes del juego otra vez en {}", cap.describe()));
                 } else if let Some(lost) = cap.stalled(now, since) {
                     if cap.worked() && target.hidden.is_none() {
                         log(&format!(
@@ -613,6 +693,8 @@ fn session(
                 }
             } else {
                 front_since = None;
+                // Alt+Tab o se cerró el juego: lo que hay en pantalla está en el monitor.
+                cap.unfollow("el juego ya no está adelante");
                 #[cfg(feature = "devtools")]
                 cap.log_rate_stop();
             }

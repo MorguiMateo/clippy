@@ -1,21 +1,25 @@
 //! Captura de un monitor con DXGI Desktop Duplication. Cuál monitor lo decide `recorder`
 //! (el del juego o, si no hay juego, el de la ventana activa) y se puede cambiar sin cortar el buffer.
+//! Si el juego está adelante y Desktop Duplication no ve sus imágenes, `recorder` pasa a tomarlas con el hook de OBS
+//! (`hook.rs`) mientras siga adelante. Fuera de ese caso no se carga nada en el juego.
 //! La imagen nunca sale de la GPU: se copia a una textura propia y listo.
-//! No se inyecta nada en el juego (compatible con anticheats como Vanguard).
 
 use anyhow::{anyhow, Result};
 use windows::core::Interface;
 use std::collections::VecDeque;
 
-use windows::Win32::Foundation::{HMODULE, LUID, POINT, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_ROTATE90,
+};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 
 use super::cursor::Cursor;
 use super::screen::{self, wide};
+use super::hook::HookCapture;
 use crate::log::log;
 
 /// Una duplicación que no se pudo abrir se reintenta enseguida durante `QUICK_FOR` (un juego que cambia el modo
@@ -33,6 +37,8 @@ const STALL: i64 = 50_000_000;
 const GAME_MIN: usize = 25;
 /// Qué parte del monitor tiene que cambiar en una imagen para que sea del juego (en décimos).
 const GAME_COVER: u64 = 9;
+/// Cuánto se espera la primera imagen del hook de OBS antes de darlo por fallado (100 ns).
+const HOOK_WAIT: i64 = 150_000_000;
 /// Imágenes del juego que tiene que haber recibido una sesión para darla por andando (2 s a 60 fps).
 const WORKED: u32 = 120;
 
@@ -122,6 +128,10 @@ pub struct Capture {
     /// Se pidió el cursor (`set_cursor`) y con qué se dibuja (None si apagado o si no se pudo preparar).
     cursor_on: bool,
     cursor: Option<Cursor>,
+    /// El hook de OBS en el juego, cuando se toman sus imágenes así en vez de las del monitor (`follow`).
+    hook: Option<HookCapture>,
+    /// El hook dejó de andar y se volvió al monitor (lo lee `recorder` con `hook_failed`).
+    hook_failed: bool,
 }
 
 impl Capture {
@@ -204,6 +214,8 @@ impl Capture {
                 stats: Stats::default(),
                 cursor_on: false,
                 cursor: None,
+                hook: None,
+                hook_failed: false,
             };
             cap.open()?;
             Ok(cap)
@@ -218,7 +230,10 @@ impl Capture {
     /// Con el juego adelante desde `since`: si hace más de `STALL` y no llegan sus imágenes (menos de `GAME_MIN` en los
     /// últimos `STALL`), cuántas veces se perdió la duplicación desde la última imagen nueva.
     pub fn stalled(&self, now: i64, since: i64) -> Option<u32> {
-        (now - since > STALL && !self.sees_game(now)).then_some(self.dup_lost)
+        // Un hook recién cargado puede tardar más: el juego tiene que presentar un cuadro (en una pantalla de carga puede
+        // no hacerlo por un rato).
+        let wait = if self.hook.as_ref().is_some_and(|h| !h.delivered()) { HOOK_WAIT } else { STALL };
+        (now - since > wait && !self.sees_game(now)).then_some(self.dup_lost)
     }
 
     /// Con el juego adelante desde `since`: hace más de `STALL` y llegan sus imágenes. Unas sueltas del escritorio,
@@ -279,9 +294,42 @@ impl Capture {
         self.game_frames >= WORKED
     }
 
-    /// "\\.\DISPLAY2 (NVIDIA GeForce RTX 2060)", para el log.
+    /// "\\.\DISPLAY2 (NVIDIA GeForce RTX 2060)" o, con el hook, "el juego por el hook de OBS en \\.\DISPLAY2 (NVIDIA
+    /// GeForce RTX 2060)", para el log.
     pub fn describe(&self) -> String {
-        format!("{} ({})", self.out.name, self.gpu)
+        let what = if self.hook.is_some() { "el juego por el hook de OBS en " } else { "" };
+        format!("{what}{} ({})", self.out.name, self.gpu)
+    }
+
+    /// Pasa a tomar las imágenes del juego de `window` con el hook de OBS. Hasta que el hook tenga la primera se sigue
+    /// con el monitor. Las imágenes del juego se cuentan de cero: desde acá, `flowing` y `stalled` hablan del hook.
+    pub fn follow(&mut self, window: HWND, frame_dur: i64) -> Result<()> {
+        self.hook = Some(HookCapture::start(&self.device, window, frame_dur)?);
+        self.game_at.clear();
+        log(&format!("capturando {}", self.describe()));
+        Ok(())
+    }
+
+    /// Vuelve a capturar el monitor (`why` va al log). No hace nada si ya se capturaba el monitor.
+    pub fn unfollow(&mut self, why: &str) {
+        if self.hook.take().is_none() {
+            return;
+        }
+        self.game_at.clear();
+        // Al abrirse, Desktop Duplication manda la pantalla entera: si no, hasta que algo cambie en el monitor el video
+        // seguiría con la última imagen del juego.
+        (self.dup, self.retry_at) = (None, 0);
+        log(&format!("{why}: se vuelve a capturar {}", self.describe()));
+    }
+
+    /// Se toman las imágenes del juego con el hook (o se está esperando la primera).
+    pub fn following(&self) -> bool {
+        self.hook.is_some()
+    }
+
+    /// El hook dejó de andar desde la última vez que se preguntó (ya se volvió al monitor).
+    pub fn hook_failed(&mut self) -> bool {
+        std::mem::take(&mut self.hook_failed)
     }
 
     /// Si se perdió la placa, por qué (`GetDeviceRemovedReason`), para el log.
@@ -435,6 +483,25 @@ impl Capture {
         if test_lost(now) {
             return Err(self.lost("prueba CLIPPY_TEST_LOST", &"sin error"));
         }
+        if let Some(h) = &mut self.hook {
+            match h.poll() {
+                // La textura del hook tiene siempre la última imagen del juego: se copia en cada cuadro del video.
+                Ok(Some((tex, format))) => {
+                    let r = self.copy(&tex, DXGI_MODE_ROTATION_IDENTITY, Some(format));
+                    self.check(r)?;
+                    self.arrived(now, true);
+                    return Ok(());
+                }
+                // Mientras se engancha, el monitor.
+                Ok(None) => {}
+                // Sin imágenes del juego: `recorder` lo nota con `stalled` y vuelve al monitor.
+                Err(e) => {
+                    log(&format!("el hook de OBS dejó de andar: {e:#}"));
+                    self.unfollow("sin el hook");
+                    self.hook_failed = true;
+                }
+            }
+        }
         if self.dup.is_none() {
             if now < self.retry_at {
                 return Ok(());
@@ -478,7 +545,7 @@ impl Capture {
                 }
                 let r = if info.LastPresentTime != 0 {
                     match res {
-                        Some(res) => res.cast::<ID3D11Texture2D>().map_err(Into::into).and_then(|t| self.copy(&t)),
+                        Some(res) => res.cast::<ID3D11Texture2D>().map_err(Into::into).and_then(|t| self.copy(&t, self.rotation, None)),
                         None => Ok(()),
                     }
                 } else {
@@ -514,17 +581,22 @@ impl Capture {
         Ok(())
     }
 
-    fn copy(&mut self, frame: &ID3D11Texture2D) -> Result<()> {
+    /// Copia `frame`, que llega con `rotation`, a la imagen propia (`latest`). `format`: el de la imagen, si `frame` no
+    /// lo dice (la textura del hook es "sin tipo" y la conversión necesita uno).
+    fn copy(&mut self, frame: &ID3D11Texture2D, rotation: DXGI_MODE_ROTATION, format: Option<DXGI_FORMAT>) -> Result<()> {
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             frame.GetDesc(&mut d);
-            let turned = matches!(self.rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270);
+            if let Some(f) = format {
+                d.Format = f;
+            }
+            let turned = matches!(rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270);
             let image = if turned { (d.Height, d.Width) } else { (d.Width, d.Height) };
             let shape = self.stretch.unwrap_or(image);
             let fits = self.latest.as_ref().is_some_and(|f| {
                 let mut l = D3D11_TEXTURE2D_DESC::default();
                 f.tex.GetDesc(&mut l);
-                (f.rotation, f.shape) == (self.rotation, shape) && (l.Width, l.Height, l.Format) == (d.Width, d.Height, d.Format)
+                (f.rotation, f.shape) == (rotation, shape) && (l.Width, l.Height, l.Format) == (d.Width, d.Height, d.Format)
             });
             if !fits {
                 d.MipLevels = 1;
@@ -537,9 +609,9 @@ impl Capture {
                 self.device.CreateTexture2D(&d, None, Some(&mut t))?;
                 let tex = t.ok_or_else(|| anyhow!("sin textura de captura"))?;
                 if shape.0 as u64 * image.1 as u64 != shape.1 as u64 * image.0 as u64 {
-                    log(&format!("{} a {}x{}: estirado a la forma del monitor ({}x{})", self.out.name, image.0, image.1, shape.0, shape.1));
+                    log(&format!("{} a {}x{}: estirado a la forma del monitor ({}x{})", self.describe(), image.0, image.1, shape.0, shape.1));
                 }
-                self.latest = Some(Frame { tex, rotation: self.rotation, shape });
+                self.latest = Some(Frame { tex, rotation, shape });
             }
             if let Some(f) = &self.latest {
                 self.context.CopyResource(&f.tex, frame);

@@ -10,6 +10,9 @@ mod encoder;
 mod game;
 mod mux;
 pub mod screen;
+mod hook;
+#[cfg(feature = "devtools")]
+pub use hook::test as test_hook;
 mod track;
 pub mod recorder;
 

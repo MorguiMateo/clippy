@@ -15,8 +15,12 @@
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.
 //! - `--test-download`: descarga la versión publicada como el botón "Actualizar".
 //! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`: ver `editor::devtools`.
-//! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [oculto]`: un juego de mentira en pantalla completa exclusiva
-//!   (D3D11, cambia el modo de video como una resolución estirada) que cambia de color en cada cuadro; con `alttab`, cada
+//! - `--test-hook <segundos>`: engancha con el hook de OBS el juego de mentira de `--test-fullscreen` (con `chica` no
+//!   tapa la pantalla) y anota cada segundo el color del centro de la imagen que llega.
+//! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [oculto] [sinbordes] [chica]`: un juego de mentira en pantalla completa
+//!   exclusiva (D3D11, cambia el modo de video como una resolución estirada) que cambia de color en cada cuadro; con
+//!   `sinbordes`, en una ventana sin bordes del tamaño del monitor (con `CLIPPY_TEST_HIDDEN=1` en la grabadora, el monitor
+//!   no lo ve y se usa el hook de OBS); con `alttab`, cada
 //!   6 s sale 2 s y vuelve; con `oculto`, pide que no se capture su ventana, como VALORANT a veces. Para que cuente como
 //!   juego, corré una copia del exe con otro nombre ("clippy" no es juego).
 
@@ -30,6 +34,9 @@ pub fn run(args: &[String]) -> Option<i32> {
     let at = |flag: &str| args.iter().position(|a| a == flag);
     if at("--test-download").is_some() {
         return Some(test_download());
+    }
+    if let Some(i) = at("--test-hook") {
+        return Some(crate::record::test_hook(&args[i + 1..]));
     }
     if let Some(i) = at("--test-fullscreen") {
         return Some(test_fullscreen(&args[i + 1..]));
@@ -175,13 +182,33 @@ fn test_fullscreen(args: &[String]) -> i32 {
         unsafe { DefWindowProcW(h, m, wp, lp) }
     }
     let size = args.first().and_then(|s| s.split_once('x')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
-    let (w, h): (u32, u32) = size.unwrap_or((1920, 1080));
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
+    // Con "sinbordes", una ventana sin bordes que tapa justo el monitor principal (al tamaño de su escritorio, no de
+    // `size`) y presenta con el modelo flip, como los juegos de hoy: así Windows la puede mandar directo a la pantalla.
+    // Con "chica", lo mismo en una ventana de 640x360 en una esquina: no tapa la pantalla ni necesita estar adelante
+    // (para `--test-hook`).
+    let small = args.iter().any(|a| a == "chica");
+    let borderless = small || args.iter().any(|a| a == "sinbordes");
+    let screen = || unsafe { (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32) };
+    let (w, h): (u32, u32) = if small {
+        (640, 360)
+    } else if borderless {
+        screen()
+    } else {
+        size.unwrap_or((1920, 1080))
+    };
     unsafe {
         let inst = GetModuleHandleW(None).unwrap();
         let class = w!("ClippyPruebaPantallaCompleta");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, ..Default::default() });
         let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, class, WS_POPUP | WS_VISIBLE, 0, 0, w as i32, h as i32, None, None, inst, None).unwrap();
+        // Windows no deja tomar el foco a un programa abierto desde atrás: un Alt suelto se lo permite (como un juego que
+        // se abre desde su launcher).
+        if !small {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+            keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
         let _ = SetForegroundWindow(hwnd);
         if args.iter().any(|a| a == "oculto") {
             println!("no se deja capturar: {:?}", SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE));
@@ -200,7 +227,7 @@ fn test_fullscreen(args: &[String]) -> i32 {
             BufferCount: 2,
             OutputWindow: hwnd,
             Windowed: true.into(),
-            SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+            SwapEffect: if borderless { DXGI_SWAP_EFFECT_FLIP_DISCARD } else { DXGI_SWAP_EFFECT_DISCARD },
             Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH.0 as u32,
         };
         let (mut sc, mut dev, mut ctx) = (None, None, None);
@@ -219,8 +246,11 @@ fn test_fullscreen(args: &[String]) -> i32 {
         )
         .unwrap();
         let (sc, dev, ctx): (IDXGISwapChain, ID3D11Device, ID3D11DeviceContext) = (sc.unwrap(), dev.unwrap(), ctx.unwrap());
-        println!("pantalla completa: {:?}", sc.SetFullscreenState(true, None));
-        println!("modo {w}x{h}: {:?}", sc.ResizeTarget(&mode));
+        println!("ventana {w}x{h}");
+        if !borderless {
+            println!("pantalla completa: {:?}", sc.SetFullscreenState(true, None));
+            println!("modo {w}x{h}: {:?}", sc.ResizeTarget(&mode));
+        }
         // Con "alttab", cada 6 s sale 2 s de la pantalla completa (minimizado), como un Alt+Tab, y vuelve.
         let alttab = args.iter().any(|a| a == "alttab");
         let mut out = false;
@@ -242,8 +272,10 @@ fn test_fullscreen(args: &[String]) -> i32 {
                 } else {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
-                    let _ = sc.SetFullscreenState(true, None);
-                    let _ = sc.ResizeTarget(&mode);
+                    if !borderless {
+                        let _ = sc.SetFullscreenState(true, None);
+                        let _ = sc.ResizeTarget(&mode);
+                    }
                 }
                 println!("{:.1} s: {}", secs_in, if out { "Alt+Tab afuera" } else { "vuelve al juego" });
             }
