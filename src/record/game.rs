@@ -127,14 +127,20 @@ impl Detector {
         }
     }
 
+    /// Ventana del juego (la última que estuvo adelante en pantalla completa), si sigue abierta.
+    pub fn window(&self) -> Option<HWND> {
+        let w = self.game.as_ref()?.window;
+        unsafe { IsWindow(w) }.as_bool().then_some(w)
+    }
+
     /// El juego está adelante en pantalla completa ahora mismo (ahí manda imágenes todo el tiempo).
     pub fn in_front(&self) -> bool {
         self.in_front
     }
 
     /// El juego le pidió a Windows que no se capture su ventana (`SetWindowDisplayAffinity`): Desktop Duplication ve lo
-    /// que hay detrás (el escritorio, Discord) y Windows.Graphics.Capture se niega. Ninguna captura lo puede ver sin
-    /// meterse en el juego, que es lo que un anticheat castiga. VALORANT lo hace a veces en medio de una partida y no lo
+    /// que hay detrás (el escritorio, Discord) y Windows.Graphics.Capture se niega. Solo lo ve el hook de OBS
+    /// (`hook.rs`), que toma la imagen adentro del juego. VALORANT lo hace a veces en medio de una partida y no lo
     /// deshace hasta que se reinicia.
     pub fn blocks_capture(&self) -> bool {
         let Some(g) = &self.game else { return false };
