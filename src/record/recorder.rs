@@ -741,6 +741,8 @@ fn session(
         let visible = cfg.capture_mode == CaptureMode::Screen || (au.game.visible() && game_on_cap);
         // En "Solo juegos" sin el juego a la vista el video va en negro: no se copia una pantalla que se descartaría.
         // La primera imagen sí hace falta, para preparar la conversión.
+        // La pantalla se está moviendo y no hay imagen nueva para este cuadro.
+        let mut missed = false;
         if visible || conv.is_none() {
             let before = cap.version;
             cap.poll(now)?;
@@ -751,6 +753,7 @@ fn session(
                 at = now_100ns() - t0;
                 cap.poll(at)?;
             }
+            missed = cap.version == before && cap.moving(at);
         }
         if let Some(f) = &cap.latest {
             if !conv.as_ref().is_some_and(|c| c.is_for(f)) {
@@ -768,6 +771,9 @@ fn session(
             for p in &out {
                 perf.encoded(p.pts, p.data.len(), p.key, got_at);
             }
+        }
+        if let (Some(c), Some(p)) = (&mut conv, out.last()) {
+            c.encoded(p.pts);
         }
         let added = out.len();
         packets.extend(out.drain(..));
@@ -798,7 +804,7 @@ fn session(
                     log(&c.probe(&f.tex, &tex));
                 }
                 let late = cap.check(c.converting())?;
-                cap.gpu_late(late, now);
+                cap.pace(late, missed, now);
                 #[cfg(feature = "devtools")]
                 if enc.pending_input > 0 && c.queued() > 0 {
                     perf.gpu_late();

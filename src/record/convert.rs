@@ -66,8 +66,9 @@ pub struct Converter {
     vctx: ID3D11VideoContext,
     vp: ID3D11VideoProcessor,
     inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    /// Crece a medida que hace falta, hasta `pool_size`: con la placa libre alcanzan dos o tres imágenes.
     pool: Vec<Slot>,
-    next: usize,
+    pool_size: usize,
     /// La última conversión: de qué versión de la imagen (`Capture::version`) y en qué lugar del pool quedó.
     last: Option<(u64, usize)>,
     /// Tamaño del video (para crear el cuadro negro).
@@ -76,6 +77,8 @@ pub struct Converter {
     black: Option<ID3D11Texture2D>,
     /// Cuadros en orden para el encoder: (lugar del pool, o None si es el negro; tiempo).
     queue: VecDeque<(Option<usize>, i64)>,
+    /// Los que ya se le pasaron al encoder y de los que todavía no salió su paquete: los puede estar leyendo.
+    encoding: VecDeque<(Option<usize>, i64)>,
     /// La señal que avisa qué conversiones terminaron, y cuántas se mandaron. Sin ella (Windows 10 anterior a la 1703) va una
     /// consulta por conversión. Con la pantalla quieta NVIDIA no contesta la consulta hasta que se le manda otra cosa.
     fence: Option<(ID3D11Fence, ID3D11DeviceContext4)>,
@@ -121,45 +124,6 @@ impl Converter {
             let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
             let vp = vdev.CreateVideoProcessor(&en, 0)?;
 
-            let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
-                },
-            };
-            let fence = fence(device, context);
-            let mut pool = Vec::with_capacity(pool_size);
-            for _ in 0..pool_size {
-                let mut td = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut t = None;
-                if device.CreateTexture2D(&td, None, Some(&mut t)).is_err() {
-                    td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                    device.CreateTexture2D(&td, None, Some(&mut t))?;
-                }
-                let t = t.unwrap();
-                let mut ov = None;
-                vdev.CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut ov))?;
-                let done = if fence.is_some() {
-                    Done::Fence(0)
-                } else {
-                    let mut q = None;
-                    device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
-                    Done::Query(q.unwrap())
-                };
-                pool.push(Slot { tex: t, view: ov.unwrap(), done, reading: None });
-            }
-
             // Colores correctos: RGB completo -> YUV BT.709 rango limitado.
             if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
                 v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
@@ -195,13 +159,14 @@ impl Converter {
                 vctx,
                 vp,
                 inputs: Vec::new(),
-                pool,
-                next: 0,
+                pool: Vec::new(),
+                pool_size,
                 last: None,
                 size: (w, h),
                 black: None,
                 queue: VecDeque::new(),
-                fence,
+                encoding: VecDeque::new(),
+                fence: fence(device, context),
                 count: 0,
             })
         }
@@ -268,6 +233,67 @@ impl Converter {
         black.ok_or_else(|| anyhow::anyhow!("sin cuadro negro"))
     }
 
+    /// Una imagen más para el pool.
+    fn slot(&self) -> Result<Slot> {
+        let (w, h) = self.size;
+        let mut td = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+        };
+        let (mut tex, mut view) = (None, None);
+        unsafe {
+            if self.device.CreateTexture2D(&td, None, Some(&mut tex)).is_err() {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                self.device.CreateTexture2D(&td, None, Some(&mut tex))?;
+            }
+            let tex = tex.ok_or_else(|| anyhow::anyhow!("sin textura NV12"))?;
+            self.vdev.CreateVideoProcessorOutputView(&tex, &self.en, &ovd, Some(&mut view))?;
+            let done = if self.fence.is_some() {
+                Done::Fence(0)
+            } else {
+                let mut q = None;
+                self.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
+                Done::Query(q.ok_or_else(|| anyhow::anyhow!("sin consulta"))?)
+            };
+            Ok(Slot { tex, view: view.ok_or_else(|| anyhow::anyhow!("sin vista NV12"))?, done, reading: None })
+        }
+    }
+
+    /// Un lugar del pool que no usa nadie: ni la fila, ni el encoder, ni la última imagen (se puede volver a mandar). None si
+    /// están todos ocupados.
+    fn free_slot(&mut self) -> Result<Option<usize>> {
+        let last = self.last.map(|(_, i)| i);
+        let used = |i: usize| last == Some(i) || self.queue.iter().chain(&self.encoding).any(|&(s, _)| s == Some(i));
+        if let Some(i) = (0..self.pool.len()).find(|&i| !used(i)) {
+            return Ok(Some(i));
+        }
+        if self.pool.len() >= self.pool_size {
+            return Ok(None);
+        }
+        let s = self.slot()?;
+        self.pool.push(s);
+        Ok(Some(self.pool.len() - 1))
+    }
+
+    /// Salió del encoder el paquete del cuadro `pts`: ya no lee esa imagen ni las anteriores (salen en orden).
+    pub fn encoded(&mut self, pts: i64) {
+        while self.encoding.front().is_some_and(|&(_, p)| p <= pts) {
+            self.encoding.pop_front();
+        }
+    }
+
     /// Manda a convertir la imagen actual a una textura del pool, sin esperar a la GPU: `ready` la entrega cuando
     /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro se saltea.
     /// Si la imagen no cambió desde la última conversión (`version`), vuelve a mandar esa sin convertirla: el escritorio
@@ -276,16 +302,17 @@ impl Converter {
         if self.queue.len() >= MAX_QUEUE {
             return Ok(());
         }
-        // El pool avanza solo al convertir: esa imagen sigue intacta hasta que se convierta otra encima. Con la placa atrasada
+        // La imagen de la última conversión sigue intacta: no se convierte otra encima. Con la placa atrasada o el pool ocupado
         // también se manda de nuevo, y la imagen de ahora se convierte en cuanto haya lugar.
-        let full = self.full();
-        if let Some((_, i)) = self.last.filter(|&(v, _)| full || v == version) {
-            self.queue.push_back((Some(i), pts));
+        let same = self.last.is_some_and(|(v, _)| v == version);
+        let free = if same || self.full() { None } else { self.free_slot()? };
+        let Some(i) = free else {
+            if let Some((_, last)) = self.last {
+                self.queue.push_back((Some(last), pts));
+            }
             return Ok(());
-        }
+        };
         let input = self.input(&frame.tex)?;
-        let i = self.next;
-        self.next = (self.next + 1) % self.pool.len();
         self.count += 1;
         let slot = &mut self.pool[i];
         unsafe {
@@ -369,35 +396,38 @@ impl Converter {
         images >= IN_FLIGHT
     }
 
-    /// Saca de la fila el cuadro que entregó `ready`.
+    /// Saca de la fila el cuadro que entregó `ready`: ya lo tiene el encoder.
     pub fn pop(&mut self) {
-        self.queue.pop_front();
+        self.encoding.extend(self.queue.pop_front());
     }
 
     /// Brillo promedio de la imagen capturada y de la convertida, para el log: muestra en qué paso se
     /// pierde la imagen si un clip sale negro o verde (verde = NV12 en ceros, sin escribir).
     pub fn probe(&self, captured: &ID3D11Texture2D, converted: &ID3D11Texture2D) -> String {
-        let src = self.read(captured, |d, m| {
+        let src = self.read(captured, 16, |d, m| {
             if d.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
                 return format!("formato {:?}", d.Format);
             }
-            let [b, g, r] = mean(d.Width / 16, d.Height / 16, |x, y, c| m.at(y * 16, x * 16 * 4 + c));
+            let [b, g, r] = mean(d.Width / 16, d.Height, |x, y, c| m.at(y, x * 16 * 4 + c));
             format!("RGB medio ({r}, {g}, {b})")
         });
-        let nv12 = self.read(converted, |d, m| {
-            let [y] = mean(d.Width / 16, d.Height / 16, |x, y, _| m.at(y * 16, x * 16));
+        let nv12 = self.read(converted, 16, |d, m| {
+            let [y] = mean(d.Width / 16, d.Height, |x, y, _| m.at(y, x * 16));
             // En NV12 el plano de color (U y V intercalados) va después de las filas de Y.
-            let [u, v] = mean(d.Width / 32, d.Height / 32, |x, y, c| m.at(d.Height + y * 16, x * 32 + c));
+            let [u, v] = mean(d.Width / 32, d.Height / 2, |x, y, c| m.at(d.Height + y, x * 32 + c));
             format!("Y {y}, U {u}, V {v}")
         });
         format!("control de imagen: captura {src}; convertida {nv12}")
     }
 
-    /// Copia `tex` a la CPU y la pasa a `f`.
-    fn read(&self, tex: &ID3D11Texture2D, f: impl Fn(&D3D11_TEXTURE2D_DESC, &Mapped) -> String) -> String {
+    /// Copia a la CPU `bands` franjas de dos filas de `tex`, repartidas de arriba a abajo, y se las pasa juntas a `f`. No la
+    /// imagen entera: el controlador se queda con esa memoria (12 MB a 1080p) hasta que se cierra Clippy.
+    fn read(&self, tex: &ID3D11Texture2D, bands: u32, f: impl Fn(&D3D11_TEXTURE2D_DESC, &Mapped) -> String) -> String {
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut d);
+            let step = (d.Height / bands) & !1;
+            d.Height = bands * 2;
             let mut sd = d;
             sd.MipLevels = 1;
             sd.ArraySize = 1;
@@ -410,7 +440,11 @@ impl Converter {
                 return format!("no se pudo leer ({e})");
             }
             let staging = staging.unwrap();
-            self.context.CopyResource(&staging, tex);
+            for i in 0..bands {
+                let y = i * step;
+                let band = D3D11_BOX { left: 0, top: y, front: 0, right: d.Width & !1, bottom: y + 2, back: 1 };
+                self.context.CopySubresourceRegion(&staging, 0, 0, i * 2, 0, tex, 0, Some(&band));
+            }
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             if let Err(e) = self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)) {
                 return format!("no se pudo leer ({e})");

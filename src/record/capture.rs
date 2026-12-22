@@ -50,22 +50,25 @@ const WORKED: u32 = 120;
 /// Con una imagen nueva en este lapso, la pantalla se está moviendo (100 ns).
 const MOVING: i64 = 1_000_000;
 
-/// La placa va atrasada si durante `LOAD_BUSY` seguidos al menos `LOAD_ON` de cada 100 cuadros la encuentran sin terminar la
-/// conversión anterior: ahí la copia con Direct3D 11 pierde la mitad de las imágenes (con 45, unas 2 de cada 60, que no pagan
-/// la memoria). Deja de estarlo cuando son menos de `LOAD_OFF` durante `LOAD_CALM` seguidos: un menú o una pantalla de carga
-/// no alcanzan. Se cuenta de a `LOAD_WINDOW`. Tiempos en 100 ns.
+/// Con la placa cargada la copia con Direct3D 11 pierde imágenes. Se da por así si durante `LOAD_BUSY` seguidos al menos
+/// `LOAD_LATE` de cada 100 cuadros encuentran sin terminar la conversión anterior y al menos `LOAD_MISSED` se quedan sin imagen
+/// nueva con la pantalla en movimiento. Lo segundo solo no alcanza: también pasa con un juego a menos cuadros por segundo que
+/// el video. Se termina cuando los atrasados son menos de `LOAD_OFF` durante `LOAD_CALM` seguidos: un menú o una pantalla de
+/// carga no alcanzan. Se cuenta de a `LOAD_WINDOW`. Tiempos en 100 ns.
 const LOAD_WINDOW: i64 = 10_000_000;
-const LOAD_ON: u32 = 65;
+const LOAD_LATE: u32 = 25;
+const LOAD_MISSED: u32 = 10;
 const LOAD_BUSY: i64 = 30_000_000;
-const LOAD_OFF: u32 = 30;
+const LOAD_OFF: u32 = 5;
 const LOAD_CALM: i64 = 300_000_000;
 
-/// Cuánto se atrasa la placa (ver `Capture::gpu_late`).
+/// Cuánto se atrasa la placa (ver `Capture::pace`).
 #[derive(Default)]
 struct Load {
     since: i64,
     frames: u32,
     late: u32,
+    missed: u32,
     /// Desde cuándo está así, sin interrupción.
     busy_since: Option<i64>,
     calm_since: Option<i64>,
@@ -73,21 +76,22 @@ struct Load {
 
 impl Load {
     /// Un cuadro más. Al final de cada `LOAD_WINDOW`, si la placa va atrasada (Some(true)) o si hace rato que no (Some(false)).
-    fn add(&mut self, late: bool, now: i64) -> Option<bool> {
+    fn add(&mut self, late: bool, missed: bool, now: i64) -> Option<bool> {
         self.frames += 1;
         self.late += late as u32;
+        self.missed += missed as u32;
         if now - self.since < LOAD_WINDOW {
             return None;
         }
-        let percent = self.late * 100 / self.frames;
-        (self.since, self.frames, self.late) = (now, 0, 0);
+        let (late, missed) = (self.late * 100 / self.frames, self.missed * 100 / self.frames);
+        (self.since, self.frames, self.late, self.missed) = (now, 0, 0, 0);
         // Desde el comienzo de este tramo, si el anterior no estaba igual.
         let lasted = |on: bool, since: &mut Option<i64>, long: i64| {
             *since = on.then(|| since.unwrap_or(now - LOAD_WINDOW));
             since.is_some_and(|s| now - s >= long)
         };
-        let busy = lasted(percent >= LOAD_ON, &mut self.busy_since, LOAD_BUSY);
-        let calm = lasted(percent < LOAD_OFF, &mut self.calm_since, LOAD_CALM);
+        let busy = lasted(late >= LOAD_LATE && missed >= LOAD_MISSED, &mut self.busy_since, LOAD_BUSY);
+        let calm = lasted(late < LOAD_OFF, &mut self.calm_since, LOAD_CALM);
         (busy || calm).then_some(busy)
     }
 }
@@ -257,11 +261,15 @@ impl Capture {
             let adesc = adapter.GetDesc1()?;
             let mut device = None;
             let mut context = None;
+            // Sin los hilos internos del controlador: con tan pocas llamadas por cuadro, pasarle el trabajo a otro hilo cuesta más
+            // que hacerlo (en NVIDIA, un tercio del procesador que usa la grabadora).
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -747,9 +755,9 @@ impl Capture {
         self.latest.is_some() && now - self.arrived_at < MOVING
     }
 
-    /// Anota si la placa terminó tarde la última conversión, una vez por cuadro. Con la placa atrasada se pasa a copiar con
+    /// Anota, una vez por cuadro, si la placa terminó tarde la última conversión y si faltó una imagen nueva (`missed`). Con la placa atrasada se pasa a copiar con
     /// el motor de copia (`dma.rs`), y cuando deja de estarlo se vuelve a Direct3D 11 y se suelta esa memoria.
-    pub fn gpu_late(&mut self, late: bool, now: i64) {
+    pub fn pace(&mut self, late: bool, missed: bool, now: i64) {
         if let Some(d) = self.preparing.as_ref().and_then(|p| p.done()) {
             self.preparing = None;
             match d {
@@ -762,7 +770,7 @@ impl Capture {
                 Err(e) => self.dma_failed(&e),
             }
         }
-        match self.load.add(late, now) {
+        match self.load.add(late, missed, now) {
             Some(true) if self.dma.is_none() && self.preparing.is_none() && !self.no_dma && self.hook.is_none() => {
                 self.preparing = Some(Preparing::start(&self.adapter, &self.device));
             }
