@@ -16,8 +16,8 @@ deja la tabla en `bench.md`. Tapa la pantalla unos 50 s por escenario: avisale a
 
 - `cuelgue-placa` y `cuelgue-placa-hook` cuelgan la placa de verdad: solo si el usuario lo aprueba en el momento, con lo
   suyo guardado y su Clippy cerrado.
-- `placa-perdida` y `hilo-colgado` son fallas inyectadas: que `hilo-colgado` se frene no es un hallazgo, muestra si la grabadora
-  sabe salir de eso.
+- `placa-perdida` y `hilo-colgado` son fallas inyectadas: que `hilo-colgado` se frene unos 8 s no es un hallazgo (es lo que
+  espera `record/watch.rs` antes de seguir con otro hilo). Que no vuelva sola, sí.
 - Para comparar dos versiones, corré la suite con cada exe y compará los `bench.json`.
 
 ## 1. Preparar
@@ -105,8 +105,10 @@ El exe sale con 0 si todo está bien, con 3 si hay algo para revisar y con 1 si 
   - `conversion_sin_terminar`: el cuadro más viejo de la fila seguía sin convertir. La placa atiende la conversión
     detrás del juego.
   - `encoder_sin_pedir`: había cuadros listos y el encoder no pidió más (encoder saturado).
-  - `descartados_fila_llena`: la fila de conversiones (`IN_FLIGHT`) estaba llena y el cuadro nuevo se perdió.
+  - `descartados_fila_llena`: la fila de cuadros (`MAX_QUEUE`) estaba llena y el cuadro nuevo se perdió. Con
+    `IN_FLIGHT` imágenes sin convertir no se pierde el cuadro: repite la última, y se ve en `imagenes_nuevas`.
   - Si no hay ninguna de las tres, no llegaron imágenes nuevas (la captura no entregó).
+- El trabajo por vuelta incluye hasta 8 ms de espera de la imagen (`IMAGE_WAIT`), que no es procesador.
 - `cpu_muestreo_pct` es lo que costó medir (sobre todo los contadores de la placa). Ya está descontado de `cpu_pct`.
 - Las dudas se responden en `perf.jsonl`: picos alrededor de cada `guardando: true`, saltos, cuándo empezó a crecer algo.
 
@@ -117,8 +119,8 @@ El exe sale con 0 si todo está bien, con 3 si hay algo para revisar y con 1 si 
 | Sube la RAM fuera de los buffers | Paquetes que no se sueltan (`trim_video` en `record/recorder.rs`), muestras de Media Foundation sin liberar (`record/encoder.rs`), hilos de guardado (`record/mux.rs`), bloques de audio sin mezclar (`record/audio.rs`) y paquetes AAC de la pista (`trim_before` en `record/track.rs`). |
 | Sube la memoria de video | Texturas que se recrean: el pool de `Converter` (`record/convert.rs`), la copia de la captura y el cursor (`record/capture.rs`, `record/cursor.rs`). |
 | Suben los hilos o los handles | Hilos de audio (`Audio::open`, `record/audio.rs`), eventos de WASAPI, procesos abiertos en `record/game.rs`, hilos de guardado. |
-| Tirones por conversión sin terminar | La placa atiende la conversión detrás del juego: prioridad de Clippy en la placa (`Capture::open_on` en `record/capture.rs`). |
-| Tirones por encoder sin pedir o fila llena | El encoder no da abasto un rato o comparte el dispositivo D3D11 con la placa ocupada por el juego: revisar `IN_FLIGHT` en `record/convert.rs`, `pool` en `session` (`record/recorder.rs`) y la prioridad en la placa (`Capture::open_on` en `record/capture.rs`). |
+| Tirones por conversión sin terminar | La placa atiende la conversión detrás del juego: cuándo se prende el motor de copia (`Load` en `record/capture.rs`, `record/dma.rs`) y la prioridad de Clippy en la placa (`Capture::open_on`). |
+| Tirones por encoder sin pedir o fila llena | El encoder no da abasto un rato o comparte el dispositivo D3D11 con la placa ocupada por el juego: revisar `IN_FLIGHT` y `MAX_QUEUE` en `record/convert.rs`, `pool` en `session` (`record/recorder.rs`) y la prioridad en la placa (`Capture::open_on` en `record/capture.rs`). |
 | `fps_real` por debajo de lo pedido | Encoder saturado (`pending_input`), conversiones en vuelo llenas (`IN_FLIGHT` en `record/convert.rs`), placa al 100 %. |
 | Trabajo por cuadro alto o cuadros salteados | Lo que corre en cada vuelta de `session` (`record/recorder.rs`): `au.sync`, `game.poll`, `cap.aim` cada 250 ms, `save_clip`. |
 | Grabación frenada al guardar | `save_clip` en el hilo de grabación (`record/recorder.rs`). |

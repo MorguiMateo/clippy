@@ -7,6 +7,8 @@
 use anyhow::{anyhow, Result};
 use windows::core::Interface;
 use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HMODULE, HWND, LUID, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
@@ -18,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY};
 
 use super::cursor::Cursor;
+use super::dma::{Dma, Handover, Preparing};
 use super::screen::{self, wide};
 use super::hook::HookCapture;
 use crate::log::log;
@@ -39,8 +42,59 @@ const GAME_MIN: usize = 25;
 const GAME_COVER: u64 = 9;
 /// Cuánto se espera la primera imagen del hook de OBS antes de darlo por fallado (100 ns).
 const HOOK_WAIT: i64 = 150_000_000;
+/// Cuánto se espera a que el motor de copia termine (ms; tarda menos de 1). Si no llega, se mira en la vuelta siguiente.
+const COPY_WAIT: u32 = 4;
 /// Imágenes del juego que tiene que haber recibido una sesión para darla por andando (2 s a 60 fps).
 const WORKED: u32 = 120;
+
+/// Con una imagen nueva en este lapso, la pantalla se está moviendo (100 ns).
+const MOVING: i64 = 1_000_000;
+
+/// Con la placa cargada la copia con Direct3D 11 pierde imágenes. Se da por así si durante `LOAD_BUSY` seguidos al menos
+/// `LOAD_LATE` de cada 100 cuadros encuentran sin terminar la conversión anterior y al menos `LOAD_MISSED` se quedan sin imagen
+/// nueva con la pantalla en movimiento. Lo segundo solo no alcanza: también pasa con un juego a menos cuadros por segundo que
+/// el video. Se termina cuando los atrasados son menos de `LOAD_OFF` durante `LOAD_CALM` seguidos: un menú o una pantalla de
+/// carga no alcanzan. Se cuenta de a `LOAD_WINDOW`. Tiempos en 100 ns.
+const LOAD_WINDOW: i64 = 10_000_000;
+const LOAD_LATE: u32 = 25;
+const LOAD_MISSED: u32 = 10;
+const LOAD_BUSY: i64 = 30_000_000;
+const LOAD_OFF: u32 = 5;
+const LOAD_CALM: i64 = 300_000_000;
+
+/// Cuánto se atrasa la placa (ver `Capture::pace`).
+#[derive(Default)]
+struct Load {
+    since: i64,
+    frames: u32,
+    late: u32,
+    missed: u32,
+    /// Desde cuándo está así, sin interrupción.
+    busy_since: Option<i64>,
+    calm_since: Option<i64>,
+}
+
+impl Load {
+    /// Un cuadro más. Al final de cada `LOAD_WINDOW`, si la placa va atrasada (Some(true)) o si hace rato que no (Some(false)).
+    fn add(&mut self, late: bool, missed: bool, now: i64) -> Option<bool> {
+        self.frames += 1;
+        self.late += late as u32;
+        self.missed += missed as u32;
+        if now - self.since < LOAD_WINDOW {
+            return None;
+        }
+        let (late, missed) = (self.late * 100 / self.frames, self.missed * 100 / self.frames);
+        (self.since, self.frames, self.late, self.missed) = (now, 0, 0, 0);
+        // Desde el comienzo de este tramo, si el anterior no estaba igual.
+        let lasted = |on: bool, since: &mut Option<i64>, long: i64| {
+            *since = on.then(|| since.unwrap_or(now - LOAD_WINDOW));
+            since.is_some_and(|s| now - s >= long)
+        };
+        let busy = lasted(late >= LOAD_LATE && missed >= LOAD_MISSED, &mut self.busy_since, LOAD_BUSY);
+        let calm = lasted(late < LOAD_OFF, &mut self.calm_since, LOAD_CALM);
+        (busy || calm).then_some(busy)
+    }
+}
 
 /// Qué hizo `Capture::aim`.
 pub enum Aim {
@@ -73,6 +127,8 @@ pub struct Frame {
     /// La forma con la que se ve en el monitor (ya girada): la del panel si Windows la estira
     /// (resolución estirada), si no la de la imagen.
     pub shape: (u32, u32),
+    /// Lo tiene quien esté usando `tex`: hasta que lo suelte no se pisa la imagen.
+    pub lease: Rc<()>,
 }
 
 /// Un monitor visto desde una GPU.
@@ -83,6 +139,30 @@ struct Output {
     /// Tamaño del video para este monitor (ver `video_size`).
     width: u32,
     height: u32,
+}
+
+/// La duplicación abierta. Windows deja una por monitor en cada programa: si el hilo de grabación queda colgado, el que lo
+/// vigila la cierra desde afuera para que otro pueda grabar.
+#[derive(Default)]
+pub struct Duplication(Mutex<Option<Handover<IDXGIOutputDuplication>>>);
+
+impl Duplication {
+    fn put(&self, dup: IDXGIOutputDuplication) {
+        *self.0.lock().unwrap() = Some(Handover(dup));
+    }
+
+    fn take(&self) -> Option<IDXGIOutputDuplication> {
+        self.0.lock().unwrap().take().map(Handover::take)
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    pub fn close(&self) {
+        // Se suelta afuera del candado: cerrarla también puede colgarse.
+        drop(self.take());
+    }
 }
 
 pub struct Capture {
@@ -98,10 +178,12 @@ pub struct Capture {
     /// Sube cada vez que cambia lo que hay en `latest` (imagen nueva o cursor): si no subió, convertirla de nuevo daría
     /// lo mismo.
     pub version: u64,
+    /// Cuándo llegó la última imagen nueva.
+    arrived_at: i64,
     adapter: IDXGIAdapter1,
     gpu: String,
     out: Output,
-    dup: Option<IDXGIOutputDuplication>,
+    dup: Arc<Duplication>,
     rotation: DXGI_MODE_ROTATION,
     /// El modo de video del monitor al abrir la duplicación (un juego en pantalla completa exclusiva pone el suyo).
     mode: (u32, u32),
@@ -132,12 +214,22 @@ pub struct Capture {
     hook: Option<HookCapture>,
     /// El hook dejó de andar y se volvió al monitor (lo lee `recorder` con `hook_failed`).
     hook_failed: bool,
+    /// La copia por el motor de copia (None si no se puede: se copia con Direct3D 11).
+    dma: Option<Dma>,
+    /// Se está creando `dma` en otro hilo.
+    preparing: Option<Preparing>,
+    /// No anda en esta placa: no se vuelve a probar en la sesión.
+    no_dma: bool,
+    load: Load,
+    /// La imagen que se está copiando con `dma`: en qué lugar y si es del juego. Hasta que termine no se suelta.
+    copying: Option<(usize, bool)>,
 }
 
 impl Capture {
     /// Captura `monitor` (si no hay, ya no existe o está en `lost_on`, el principal u otro). Prueba cada GPU que lo ve:
     /// en notebooks con dos GPUs la que lo enumera primero no siempre puede duplicarlo.
-    pub fn new(monitor: Option<HMONITOR>, lost_on: &[HMONITOR]) -> Result<Self> {
+    /// `dup`: dónde queda abierta la duplicación.
+    pub fn new(monitor: Option<HMONITOR>, lost_on: &[HMONITOR], dup: &Arc<Duplication>) -> Result<Self> {
         #[cfg(feature = "devtools")]
         SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -153,7 +245,7 @@ impl Capture {
         let mut last = anyhow!("no monitor found to record");
         for (adapter, out) in all.into_iter().filter(|(_, o)| o.monitor == want) {
             let name = out.name.clone();
-            match Self::open_on(adapter, out, lost_on) {
+            match Self::open_on(adapter, out, lost_on, dup.clone()) {
                 Ok(c) => return Ok(c),
                 Err(e) => {
                     log(&format!("no se pudo capturar {name}: {e}"));
@@ -164,16 +256,20 @@ impl Capture {
         Err(last)
     }
 
-    fn open_on(adapter: IDXGIAdapter1, out: Output, lost_on: &[HMONITOR]) -> Result<Self> {
+    fn open_on(adapter: IDXGIAdapter1, out: Output, lost_on: &[HMONITOR], dup: Arc<Duplication>) -> Result<Self> {
         unsafe {
             let adesc = adapter.GetDesc1()?;
             let mut device = None;
             let mut context = None;
+            // Sin los hilos internos del controlador: con tan pocas llamadas por cuadro, pasarle el trabajo a otro hilo cuesta más
+            // que hacerlo (en NVIDIA, un tercio del procesador que usa la grabadora).
             D3D11CreateDevice(
                 &adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -194,10 +290,11 @@ impl Capture {
                 height: out.height,
                 latest: None,
                 version: 0,
+                arrived_at: 0,
                 adapter,
                 gpu: wide(&adesc.Description),
                 out,
-                dup: None,
+                dup,
                 rotation: DXGI_MODE_ROTATION::default(),
                 mode: (0, 0),
                 stretch: None,
@@ -216,6 +313,11 @@ impl Capture {
                 cursor: None,
                 hook: None,
                 hook_failed: false,
+                dma: None,
+                preparing: None,
+                no_dma: false,
+                load: Load::default(),
+                copying: None,
             };
             cap.open()?;
             Ok(cap)
@@ -249,6 +351,7 @@ impl Capture {
     /// Llegó una imagen nueva; `game` si cambió casi todo el monitor, como cada cuadro de un juego.
     fn arrived(&mut self, now: i64, game: bool) {
         self.dup_lost = 0;
+        self.arrived_at = now;
         if game {
             self.game_frames = (self.game_frames + 1).min(WORKED);
             self.game_at.push_back(now);
@@ -318,7 +421,8 @@ impl Capture {
         self.game_at.clear();
         // Al abrirse, Desktop Duplication manda la pantalla entera: si no, hasta que algo cambie en el monitor el video
         // seguiría con la última imagen del juego.
-        (self.dup, self.retry_at) = (None, 0);
+        self.dup.close();
+        self.retry_at = 0;
         log(&format!("{why}: se vuelve a capturar {}", self.describe()));
     }
 
@@ -334,7 +438,8 @@ impl Capture {
 
     /// Si se perdió la placa, por qué (`GetDeviceRemovedReason`), para el log.
     fn removed(&self) -> Option<String> {
-        let code = unsafe { self.device.GetDeviceRemovedReason() }.err()?.code();
+        let reason = |d: &ID3D11Device| unsafe { d.GetDeviceRemovedReason() }.err();
+        let code = reason(&self.device).or_else(|| self.dma.as_ref().and_then(|d| reason(d.device())))?.code();
         let why = match code {
             DXGI_ERROR_DEVICE_HUNG => "se colgó con comandos de Clippy",
             DXGI_ERROR_DEVICE_REMOVED => "se desconectó la placa o se actualizó el driver",
@@ -361,12 +466,16 @@ impl Capture {
     }
 
     fn open(&mut self) -> Result<()> {
-        self.dup = None;
-        let dup = unsafe { self.out.output.DuplicateOutput(&self.device)? };
+        self.dup.close();
+        self.copying = None;
+        let dup = match &mut self.dma {
+            Some(d) => d.duplicate(&self.out.output)?,
+            None => unsafe { self.out.output.DuplicateOutput(&self.device)? },
+        };
         let desc = unsafe { dup.GetDesc() };
         self.rotation = desc.Rotation;
         self.mode = (desc.ModeDesc.Width, desc.ModeDesc.Height);
-        self.dup = Some(dup);
+        self.dup.put(dup);
         if let Some(c) = &mut self.cursor {
             c.reset();
         }
@@ -416,7 +525,7 @@ impl Capture {
             Err(e) => {
                 // Se vuelve al monitor de antes; `poll` reabre su duplicación.
                 let failed = std::mem::replace(&mut self.out, prev);
-                self.dup = None;
+                self.dup.close();
                 self.retry_at = 0;
                 if let Some(why) = self.removed() {
                     log(&format!(
@@ -445,7 +554,8 @@ impl Capture {
         match Cursor::new(&self.device) {
             Ok(c) => {
                 self.cursor = Some(c);
-                (self.dup, self.retry_at) = (None, 0);
+                self.dup.close();
+                self.retry_at = 0;
                 log("cursor del mouse: se dibuja mientras no haya un juego");
             }
             Err(e) => log(&format!("cursor del mouse: no se puede dibujar ({e})")),
@@ -504,7 +614,7 @@ impl Capture {
                 }
             }
         }
-        if self.dup.is_none() {
+        if !self.dup.is_open() {
             if now < self.retry_at {
                 return Ok(());
             }
@@ -528,12 +638,30 @@ impl Capture {
                 log(&format!("captura de {} recuperada", self.out.name));
             }
         }
-        let dup = self.dup.clone().unwrap();
+        // Mientras se usa queda acá: si el hilo se cuelga en una llamada a la duplicación, no la puede cerrar otro.
+        let Some(dup) = self.dup.take() else { return Ok(()) };
+        let with_dma = self.dma.is_some();
+        // Si en el medio falló el motor de copia, esta duplicación es la de su dispositivo.
+        if self.next(&dup, now)? && self.dma.is_some() == with_dma {
+            self.dup.put(dup);
+        }
+        Ok(())
+    }
+
+    /// Toma de `dup` la imagen más reciente. Devuelve false si `dup` ya no sirve.
+    fn next(&mut self, dup: &IDXGIOutputDuplication, now: i64) -> Result<bool> {
+        if self.copying.is_some() && !self.copied(dup, now, 0)? {
+            return Ok(true);
+        }
+        // Con todas las copias en uso (la placa convierte tarde) no hay dónde dejar otra imagen.
+        if self.dma.as_ref().is_some_and(|d| !d.has_room()) {
+            return Ok(true);
+        }
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut res: Option<IDXGIResource> = None;
         let got = unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) };
         #[cfg(feature = "devtools")]
-        let got = test_hidden(test_stall(now, got, &dup), &dup, self.latest.is_some());
+        let got = test_hidden(test_stall(now, got, dup), dup, self.latest.is_some());
         #[cfg(feature = "devtools")]
         if test_covered() && self.latest.is_some() && now - self.stats.covered_at >= COVERED_EVERY {
             // Una imagen suelta del escritorio que lo cambia entero: lo peor que puede llegar con el juego tapado.
@@ -543,7 +671,21 @@ impl Capture {
         match got {
             Ok(()) => {
                 if let Some(c) = &mut self.cursor {
-                    c.update(&dup, &info);
+                    c.update(dup, &info);
+                }
+                if let (true, Some(d), Some(res)) = (info.LastPresentTime != 0, &mut self.dma, &res) {
+                    let started = res.cast::<ID3D11Texture2D>().map_err(Into::into).and_then(|t| d.start(&t));
+                    let game = self.covers(dup, &info);
+                    #[cfg(feature = "devtools")]
+                    self.stats.add(&info, game);
+                    match started {
+                        Ok(i) => {
+                            self.copying = Some((i, game));
+                            self.copied(dup, now, COPY_WAIT)?;
+                        }
+                        Err(e) => self.drop_dma(&e)?,
+                    }
+                    return Ok(true);
                 }
                 let r = if info.LastPresentTime != 0 {
                     match res {
@@ -553,7 +695,7 @@ impl Capture {
                 } else {
                     Ok(())
                 };
-                let game = info.LastPresentTime != 0 && self.covers(&dup, &info);
+                let game = info.LastPresentTime != 0 && self.covers(dup, &info);
                 unsafe {
                     let _ = dup.ReleaseFrame();
                 }
@@ -576,11 +718,104 @@ impl Capture {
                 } else {
                     log(&format!("duplicación de {}: {e}", self.out.name));
                 }
-                self.dup = None;
                 self.retry_at = now;
+                return Ok(false);
             }
         }
+        Ok(true)
+    }
+
+    /// Si terminó la copia de `dma` (esperándola hasta `ms`), suelta la imagen de Windows y la deja en `latest`.
+    fn copied(&mut self, dup: &IDXGIOutputDuplication, now: i64, ms: u32) -> Result<bool> {
+        let (Some(d), Some((i, game))) = (&self.dma, self.copying) else { return Ok(true) };
+        match d.wait(ms) {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(e) => {
+                self.drop_dma(&e)?;
+                return Ok(false);
+            }
+        }
+        let (tex, lease) = d.image(i);
+        self.copying = None;
+        unsafe {
+            let _ = dup.ReleaseFrame();
+        }
+        let mut t = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut t) };
+        let shape = self.shape((t.Width, t.Height), self.rotation);
+        self.latest = Some(Frame { tex, rotation: self.rotation, shape, lease });
+        self.changed();
+        self.arrived(now, game);
+        Ok(true)
+    }
+
+    /// Hubo imágenes hace muy poco: si para este cuadro no llegó ninguna, puede estar por llegar.
+    pub fn moving(&self, now: i64) -> bool {
+        self.latest.is_some() && now - self.arrived_at < MOVING
+    }
+
+    /// Anota, una vez por cuadro, si la placa terminó tarde la última conversión y si faltó una imagen nueva (`missed`). Con la placa atrasada se pasa a copiar con
+    /// el motor de copia (`dma.rs`), y cuando deja de estarlo se vuelve a Direct3D 11 y se suelta esa memoria.
+    pub fn pace(&mut self, late: bool, missed: bool, now: i64) {
+        if let Some(d) = self.preparing.as_ref().and_then(|p| p.done()) {
+            self.preparing = None;
+            match d {
+                Ok(d) => {
+                    log("la placa va atrasada: las imágenes se copian con su motor de copia");
+                    self.dma = Some(d);
+                    self.dup.close();
+                    self.retry_at = 0;
+                }
+                Err(e) => self.dma_failed(&e),
+            }
+        }
+        match self.load.add(late, missed, now) {
+            Some(true) if self.dma.is_none() && self.preparing.is_none() && !self.no_dma && self.hook.is_none() => {
+                self.preparing = Some(Preparing::start(&self.adapter, &self.device));
+            }
+            Some(false) if self.dma.is_some() => {
+                log("la placa ya no va atrasada: las imágenes se vuelven a copiar con Direct3D 11");
+                self.dma = None;
+                self.copying = None;
+                self.dup.close();
+                self.retry_at = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn dma_failed(&mut self, e: &anyhow::Error) {
+        log(&format!("no se puede usar el motor de copia de la placa ({e}): se copia con Direct3D 11"));
+        self.no_dma = true;
+    }
+
+    /// El motor de copia dejó de andar: si no fue por perder la placa, se sigue copiando con Direct3D 11.
+    fn drop_dma(&mut self, e: &anyhow::Error) -> Result<()> {
+        if let Some(why) = self.removed() {
+            return Err(self.lost(&why, e));
+        }
+        self.dma_failed(e);
+        self.dma = None;
+        self.copying = None;
+        self.dup.close();
+        self.retry_at = 0;
         Ok(())
+    }
+
+    /// La forma con la que se ve en el monitor una imagen de `w` x `h` que llega con `rotation`.
+    fn shape(&self, (w, h): (u32, u32), rotation: DXGI_MODE_ROTATION) -> (u32, u32) {
+        let turned = matches!(rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270);
+        let image = if turned { (h, w) } else { (w, h) };
+        self.stretch.unwrap_or(image)
+    }
+
+    /// `latest` tiene una imagen nueva.
+    fn changed(&mut self) {
+        self.version += 1;
+        if let Some(c) = &mut self.cursor {
+            c.forget();
+        }
     }
 
     /// Copia `frame`, que llega con `rotation`, a la imagen propia (`latest`). `format`: el de la imagen, si `frame` no
@@ -592,9 +827,7 @@ impl Capture {
             if let Some(f) = format {
                 d.Format = f;
             }
-            let turned = matches!(rotation, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270);
-            let image = if turned { (d.Height, d.Width) } else { (d.Width, d.Height) };
-            let shape = self.stretch.unwrap_or(image);
+            let shape = self.shape((d.Width, d.Height), rotation);
             let fits = self.latest.as_ref().is_some_and(|f| {
                 let mut l = D3D11_TEXTURE2D_DESC::default();
                 f.tex.GetDesc(&mut l);
@@ -610,17 +843,11 @@ impl Capture {
                 let mut t = None;
                 self.device.CreateTexture2D(&d, None, Some(&mut t))?;
                 let tex = t.ok_or_else(|| anyhow!("sin textura de captura"))?;
-                if shape.0 as u64 * image.1 as u64 != shape.1 as u64 * image.0 as u64 {
-                    log(&format!("{} a {}x{}: estirado a la forma del monitor ({}x{})", self.describe(), image.0, image.1, shape.0, shape.1));
-                }
-                self.latest = Some(Frame { tex, rotation, shape });
+                self.latest = Some(Frame { tex, rotation, shape, lease: Rc::new(()) });
             }
             if let Some(f) = &self.latest {
                 self.context.CopyResource(&f.tex, frame);
-                self.version += 1;
-                if let Some(c) = &mut self.cursor {
-                    c.forget();
-                }
+                self.changed();
             }
         }
         Ok(())
