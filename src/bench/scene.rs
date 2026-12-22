@@ -13,8 +13,9 @@
 //! Escribe una línea JSON por segundo (`Second`) después de la de calibración (`Calibrated`). Esc la cierra (sale con `CLOSED`).
 //! Corré una copia del exe con otro nombre: "clippy" no cuenta como juego.
 //!
-//! `--test-gpu-hang`: cuelga la placa con un dibujo que no termina hasta que Windows reinicia el driver. Corta la imagen de toda
-//! la PC un momento y puede cerrar otros programas que usen la placa.
+//! `--test-gpu-hang`: cuelga la placa con un dibujo que no termina hasta que Windows lo corta. Mientras tanto se congela lo que
+//! usa la placa, y puede cerrar otros programas. En una RTX 3080 Ti son unos 5 s y solo pierde la placa este proceso: no es
+//! un reinicio completo del driver, en el que la pierden todos.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -403,7 +404,7 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
-/// Cuelga la placa hasta que Windows reinicia el driver. Sale con 0 si se reinició.
+/// Cuelga la placa hasta que Windows corta a este proceso. Sale con 0 si lo cortó.
 pub fn hang_gpu() -> i32 {
     let hang = || -> Result<String> {
         let p = Painter::new(&compile_shader(SHADER)?)?;
@@ -418,11 +419,11 @@ pub fn hang_gpu() -> i32 {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Err(anyhow!("la placa no se reinició en 30 s"))
+        Err(anyhow!("Windows no cortó el cuelgue en 30 s"))
     };
     match hang() {
         Ok(m) => {
-            println!("se reinició la placa {m}");
+            println!("Windows cortó el cuelgue {m}");
             0
         }
         Err(e) => {

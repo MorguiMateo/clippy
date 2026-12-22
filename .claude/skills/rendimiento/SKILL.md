@@ -14,7 +14,7 @@ Para saber cómo anda en general, si la placa al 100 % la frena o si un cambio e
 `--test-bench <carpeta> [segundos] [escenarios]` (README, "Benchmarks"): corre `--test-soak` en cada situación, con su escena, y
 deja la tabla en `bench.md`. Tapa la pantalla unos 50 s por escenario: avisale al usuario antes.
 
-- `reinicio-driver` y `reinicio-driver-hook` reinician el driver de verdad: solo si el usuario lo aprueba en el momento, con lo
+- `cuelgue-placa` y `cuelgue-placa-hook` cuelgan la placa de verdad: solo si el usuario lo aprueba en el momento, con lo
   suyo guardado y su Clippy cerrado.
 - `placa-perdida` y `hilo-colgado` son fallas inyectadas: que `hilo-colgado` se frene no es un hallazgo, muestra si la grabadora
   sabe salir de eso.

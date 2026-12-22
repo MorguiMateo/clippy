@@ -12,7 +12,7 @@
 //!   escribe un informe de rendimiento y fugas (ver `perf`).
 //!   Con `CLIPPY_TEST_FREEZE=<segundos>`, a esos segundos el hilo de grabación queda colgado para siempre.
 //! - `--test-bench <carpeta> [segundos] [escenarios]`: corre la grabadora en varias situaciones, una por una, y las compara
-//!   (ver `bench`). `--test-scene` es la imagen que se graba y `--test-gpu-hang` reinicia el driver (ver `bench::scene`).
+//!   (ver `bench`). `--test-scene` es la imagen que se graba y `--test-gpu-hang` cuelga la placa (ver `bench::scene`).
 //! - `--test-restart [vueltas] <carpeta>`: arranca y cierra la grabadora varias veces en el mismo proceso y cuenta los
 //!   hilos y handles que quedan después de cada vuelta (ver `perf::restart`).
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.

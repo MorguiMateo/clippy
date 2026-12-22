@@ -43,7 +43,7 @@ Solo con `--features devtools`:
 | `--test-soak <minutos> <carpeta> [escenario\|-] [segundos entre clips]` | Graba un rato largo midiéndose a sí misma y deja un informe de rendimiento y fugas (ver [Medir el rendimiento](#medir-el-rendimiento)). |
 | `--test-bench <carpeta> [segundos] [escenarios]` | Corre la grabadora en varias situaciones, una por una (un video, la placa al 100 %, el procesador al 100 %, fallas de la placa), y las compara en una tabla (ver [Benchmarks](#benchmarks)). |
 | `--test-scene <seg> [ms=<n>] [fps=<n>] [pasadas=<n>] [vram] [cpu] [oculto] [chica]` | La imagen que graban los benchmarks: cambia entera en cada cuadro y ocupa la placa lo que se le pida (`ms` por cuadro; sin `fps`, al 100 %). Corré una copia del exe con otro nombre para que cuente como juego. |
-| `--test-gpu-hang` | Cuelga la placa hasta que Windows reinicia el driver: corta la imagen de toda la PC y puede cerrar otros programas. |
+| `--test-gpu-hang` | Cuelga la placa hasta que Windows corta a este proceso (unos 5 s): congela la pantalla y puede cerrar otros programas. |
 | `--test-mic` | Cuánto audio entrega cada micrófono en 3 s. |
 | `--test-download` | Descarga la versión publicada como el botón "Actualizar". |
 | `--test-export`, `--test-frame`, `--test-strip` | Pruebas del editor (ver `src/editor/devtools.rs`). |
@@ -79,7 +79,7 @@ que ya se midió. Conviene cerrar tu Clippy antes.
 | `gpu-100`, `gpu-100-pesado`, `gpu-100-vram`, `gpu-100-hook` | La placa al 100 %: cuadros cortos, cuadros largos (30 fps), además con la memoria de video llena, y grabando con el hook de OBS. |
 | `cpu-100`, `todo-100` | El procesador al 100 %, y las dos cosas. |
 | `placa-perdida`, `hilo-colgado` | Fallas simuladas adentro de la grabadora: se pierde la placa, o el hilo de grabación queda colgado. |
-| `reinicio-driver`, `reinicio-driver-hook` | El driver se reinicia de verdad. Solo corren si se piden: cortan la imagen de toda la PC y pueden cerrar otros programas. Guardá lo que tengas abierto. |
+| `cuelgue-placa`, `cuelgue-placa-hook` | Otro programa cuelga la placa de verdad, grabando el monitor o con el hook de OBS. Solo corren si se piden: congelan la pantalla unos segundos y pueden cerrar otros programas. Guardá lo que tengas abierto. No es un reinicio completo del driver: Clippy no pierde la placa (eso lo simula `placa-perdida`). |
 
 Opciones, en este orden: cuántos segundos graba cada uno (40; con menos no se llega a llenar el buffer de 30 s) y cuáles
 correr, separados por comas: `--test-bench <carpeta> 40 video,gpu-100`.

@@ -26,8 +26,8 @@ use serde_json::Value;
 const ALONE: u64 = 4;
 /// Cuánto graba cada escenario (s), si no se dice. El buffer de fábrica tarda 30 en llenarse.
 const SECONDS: f64 = 40.0;
-/// Lo menos que graban los que reinician el driver (s): la grabación puede tardar más de 30 en volver.
-const RESET_SECONDS: f64 = 90.0;
+/// Lo menos que graban los que cuelgan la placa (s): la grabación puede tardar más de 30 en volver.
+const HANG_SECONDS: f64 = 90.0;
 /// Cada cuánto se guarda un clip (s).
 const CLIP_EVERY: &str = "15";
 /// Cuándo pasa lo que simulan los escenarios de fallas (s desde que se empieza a medir): entre dos clips, para que el
@@ -44,7 +44,7 @@ struct Scenario {
     env: &'static [(&'static str, &'static str)],
     /// Tiene que llevar la placa al 100 %: si no llega, no prueba lo que dice.
     full_gpu: bool,
-    /// A la mitad se reinicia el driver de verdad: solo corre si se pide por su nombre.
+    /// Al rato de empezar otro programa cuelga la placa de verdad: solo corre si se pide por su nombre.
     on_demand: bool,
 }
 
@@ -79,8 +79,8 @@ const SCENARIOS: &[Scenario] = &[
         env: &[("CLIPPY_TEST_FREEZE", FAULT_AT)],
         ..full("hilo-colgado", "Simulado: el hilo de grabación no vuelve de una llamada a la placa", &["ms=7"])
     },
-    Scenario { on_demand: true, ..full("reinicio-driver", "Real: la placa se cuelga y Windows reinicia el driver, con la placa al 100 %", &["ms=7"]) },
-    Scenario { on_demand: true, ..full("reinicio-driver-hook", "Real: lo mismo mientras se graba con el hook de OBS", &["ms=7", "oculto"]) },
+    Scenario { on_demand: true, ..full("cuelgue-placa", "Real: otro programa cuelga la placa hasta que Windows lo corta, con la placa al 100 %", &["ms=7"]) },
+    Scenario { on_demand: true, ..full("cuelgue-placa-hook", "Real: lo mismo mientras se graba con el hook de OBS", &["ms=7", "oculto"]) },
 ];
 
 /// Lo que se compara de cada escenario (los promedios, con el buffer ya lleno).
@@ -161,7 +161,7 @@ pub fn run(args: &[String]) -> i32 {
     for (n, s) in chosen.iter().enumerate() {
         let start = Instant::now();
         println!("[{}/{}] {}: {}", n + 1, chosen.len(), s.id, s.what);
-        match measure(s, &dir, if s.on_demand { seconds.max(RESET_SECONDS) } else { seconds }) {
+        match measure(s, &dir, if s.on_demand { seconds.max(HANG_SECONDS) } else { seconds }) {
             Ok(Some(o)) => {
                 println!(
                     "  {}: {:.1} fps, placa {:.0} %, freno más largo {:.1} s (tardó {:.0} s)",
@@ -252,7 +252,7 @@ fn measure(s: &Scenario, root: &Path, seconds: f64) -> Result<Option<Outcome>> {
         }
         if s.on_demand && hang.is_none() && start.elapsed().as_secs_f64() > seconds / 4.0 {
             println!("  se cuelga la placa a los {:.0} s", start.elapsed().as_secs_f64());
-            hang = Some(Proc::start(Command::new(&exe).arg(scene::HANG_ARG), &dir.join("reinicio.txt"))?);
+            hang = Some(Proc::start(Command::new(&exe).arg(scene::HANG_ARG), &dir.join("cuelgue.txt"))?);
         }
     };
     let end = scene::unix_ms();
