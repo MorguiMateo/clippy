@@ -775,6 +775,8 @@ fn session(
                         perf.dropped();
                     }
                 }
+                #[cfg(feature = "devtools")]
+                perf.image(cap.version);
                 if visible {
                     // Con un juego, nunca: muchos dibujan su propio cursor y el de Windows queda quieto en el medio.
                     cap.draw_cursor(au.game.pid().is_none());

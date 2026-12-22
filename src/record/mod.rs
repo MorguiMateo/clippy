@@ -13,6 +13,8 @@ pub mod screen;
 mod hook;
 #[cfg(feature = "devtools")]
 pub use hook::test as test_hook;
+#[cfg(feature = "devtools")]
+pub use cursor::{compile as compile_shader, Code as Shader};
 mod track;
 pub mod recorder;
 

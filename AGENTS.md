@@ -105,6 +105,8 @@ corre aislada y sin ventanas:
   `config.json` (los de fábrica) son solo de esa corrida.
 - **Editor**: `--test-export`, `--test-frame`, `--test-strip`, `--test-covers` (ver `editor/devtools.rs`).
 - **Rendimiento y fugas**: `--test-soak` (ver la skill `rendimiento`). Mide procesador y placa: va de a uno por vez.
+- **Varias situaciones**: `--test-bench` (README, "Benchmarks"). Tapa la pantalla y lleva la placa al 100 %: de a uno por vez y
+  con aviso. Los `reinicio-driver` reinician el driver de toda la PC: solo si el usuario lo aprueba.
 - **Contra Bals**: `tools/versus.ps1` (ver la skill `versus`). Abre los dos programas y tapa la pantalla: de a uno por vez y
   solo si el usuario lo pide.
 - **De a uno por vez**, porque tocan cosas de toda la PC: `--settings` y `--editor` (candado de instancia
