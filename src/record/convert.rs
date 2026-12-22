@@ -295,7 +295,7 @@ impl Converter {
     }
 
     /// Manda a convertir la imagen actual a una textura del pool, sin esperar a la GPU: `ready` la entrega cuando
-    /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro se saltea.
+    /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro repite la última imagen.
     /// Si la imagen no cambió desde la última conversión (`version`), vuelve a mandar esa sin convertirla: el escritorio
     /// quieto o un juego a menos cuadros por segundo que el video no ocupan a la placa en cada cuadro.
     pub fn convert(&mut self, frame: &Frame, pts: i64, version: u64) -> Result<()> {

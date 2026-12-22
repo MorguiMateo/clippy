@@ -273,6 +273,8 @@ src/
     game.rs        qué es "el juego" (ventana en pantalla completa), para video y audio
     cursor.rs      el cursor del mouse sobre la imagen del escritorio (en la GPU, antes de pasarla a NV12)
     track.rs       la pista de audio de los clips: mezcla los canales y la comprime a AAC (aac.rs) mientras graba
+    dma.rs         copia de la imagen por el motor de copia de la placa, para cuando el juego la tiene al 100 %
+    watch.rs       vigila al hilo de grabación: si se cuelga, sigue con otro
     capture.rs, convert.rs, encoder.rs, audio.rs, mux.rs, clock.rs
   settings/        ventana principal (mod.rs: estado; pages.rs: páginas)
   editor/          editor de clips (proceso aparte)
