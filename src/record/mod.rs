@@ -6,6 +6,7 @@ mod capture;
 pub mod clock;
 mod convert;
 mod cursor;
+mod dma;
 mod encoder;
 mod game;
 mod mux;
@@ -16,6 +17,7 @@ pub use hook::test as test_hook;
 #[cfg(feature = "devtools")]
 pub use cursor::{compile as compile_shader, Code as Shader};
 mod track;
+mod watch;
 pub mod recorder;
 
 pub use encoder::{Device, CPU_MAX_FPS, CPU_MAX_SHORT};

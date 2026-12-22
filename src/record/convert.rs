@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 
 use anyhow::Result;
 use windows::core::Interface;
@@ -12,25 +13,59 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::capture::Frame;
 
-/// Conversiones mandadas a la GPU que todavía no se le pasaron al encoder. Si se llena (la placa va atrasada con
-/// un juego al 100 %), ese cuadro no se convierte. El resto del pool queda para las que el encoder sigue leyendo.
+/// Más que las texturas entre las que se turna la captura.
+const MAX_INPUTS: usize = 8;
+
+/// Lo que tienen en común las imágenes que convierte un `Converter`.
+#[derive(PartialEq)]
+struct Source {
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    rotation: DXGI_MODE_ROTATION,
+    shape: (u32, u32),
+}
+
+impl Source {
+    fn of(f: &Frame) -> Self {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        unsafe { f.tex.GetDesc(&mut d) };
+        Self { size: (d.Width, d.Height), format: d.Format, rotation: f.rotation, shape: f.shape }
+    }
+}
+
+/// Imágenes distintas que pueden esperar en la fila. Si la GPU va más atrasada (un juego al 100 %), ese cuadro repite la
+/// última en vez de sumar otra. El resto del pool queda para las que el encoder sigue leyendo.
 const IN_FLIGHT: usize = 3;
+
+/// Cuadros que pueden esperar en la fila (medio segundo a 60): los que repiten una imagen no ocupan otro lugar del pool.
+const MAX_QUEUE: usize = 30;
 
 /// Una imagen convertida del pool, con lo que avisa cuándo la GPU terminó de escribirla.
 struct Slot {
     tex: ID3D11Texture2D,
     view: ID3D11VideoProcessorOutputView,
-    done: ID3D11Query,
+    done: Done,
+    /// La imagen que se convierte, hasta que la GPU termina de leerla (None: ya terminó).
+    reading: Option<Rc<()>>,
+}
+
+/// Con qué se sabe que la GPU terminó una conversión.
+enum Done {
+    /// La señal de `Converter::fence` llegó a este número.
+    Fence(u64),
+    Query(ID3D11Query),
 }
 
 pub struct Converter {
-    /// La imagen que convierte (si `Capture` cambia de textura, hace falta otro `Converter`).
-    src: ID3D11Texture2D,
+    /// Cómo son las imágenes que convierte (si cambia, hace falta otro `Converter`).
+    src: Source,
+    en: ID3D11VideoProcessorEnumerator,
+    vdev: ID3D11VideoDevice,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     vctx: ID3D11VideoContext,
     vp: ID3D11VideoProcessor,
-    input: ID3D11VideoProcessorInputView,
+    inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
     pool: Vec<Slot>,
     next: usize,
     /// La última conversión: de qué versión de la imagen (`Capture::version`) y en qué lugar del pool quedó.
@@ -41,6 +76,10 @@ pub struct Converter {
     black: Option<ID3D11Texture2D>,
     /// Cuadros en orden para el encoder: (lugar del pool, o None si es el negro; tiempo).
     queue: VecDeque<(Option<usize>, i64)>,
+    /// La señal que avisa qué conversiones terminaron, y cuántas se mandaron. Sin ella (Windows 10 anterior a la 1703) va una
+    /// consulta por conversión. Con la pantalla quieta NVIDIA no contesta la consulta hasta que se le manda otra cosa.
+    fence: Option<(ID3D11Fence, ID3D11DeviceContext4)>,
+    count: u64,
 }
 
 /// Un cuadro listo para el encoder.
@@ -82,22 +121,13 @@ impl Converter {
             let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
             let vp = vdev.CreateVideoProcessor(&en, 0)?;
 
-            let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
-                },
-            };
-            let mut input = None;
-            vdev.CreateVideoProcessorInputView(src, &en, &ivd, Some(&mut input))?;
-
             let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
                 },
             };
+            let fence = fence(device, context);
             let mut pool = Vec::with_capacity(pool_size);
             for _ in 0..pool_size {
                 let mut td = D3D11_TEXTURE2D_DESC {
@@ -120,9 +150,14 @@ impl Converter {
                 let t = t.unwrap();
                 let mut ov = None;
                 vdev.CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut ov))?;
-                let mut done = None;
-                device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut done))?;
-                pool.push(Slot { tex: t, view: ov.unwrap(), done: done.unwrap() });
+                let done = if fence.is_some() {
+                    Done::Fence(0)
+                } else {
+                    let mut q = None;
+                    device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
+                    Done::Query(q.unwrap())
+                };
+                pool.push(Slot { tex: t, view: ov.unwrap(), done, reading: None });
             }
 
             // Colores correctos: RGB completo -> YUV BT.709 rango limitado.
@@ -152,29 +187,54 @@ impl Converter {
             vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
 
             Ok(Self {
-                src: src.clone(),
+                src: Source::of(frame),
+                en,
+                vdev,
                 device: device.clone(),
                 context: context.clone(),
                 vctx,
                 vp,
-                input: input.unwrap(),
+                inputs: Vec::new(),
                 pool,
                 next: 0,
                 last: None,
                 size: (w, h),
                 black: None,
                 queue: VecDeque::new(),
+                fence,
+                count: 0,
             })
         }
     }
 
     pub fn is_for(&self, frame: &Frame) -> bool {
-        self.src == frame.tex
+        self.src == Source::of(frame)
+    }
+
+    /// La vista de `tex` para convertirla. Las imágenes se turnan entre pocas texturas: se crea una vez para cada una.
+    fn input(&mut self, tex: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        if let Some((_, v)) = self.inputs.iter().find(|(t, _)| t == tex) {
+            return Ok(v.clone());
+        }
+        let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
+        };
+        let mut v = None;
+        unsafe { self.vdev.CreateVideoProcessorInputView(tex, &self.en, &d, Some(&mut v))? };
+        let v = v.ok_or_else(|| anyhow::anyhow!("sin vista de la captura"))?;
+        // Al reabrir la captura las texturas son otras: no se guardan las viejas.
+        if self.inputs.len() >= MAX_INPUTS {
+            self.inputs.clear();
+        }
+        self.inputs.push((tex.clone(), v.clone()));
+        Ok(v)
     }
 
     /// Pone en la fila el cuadro negro (modo "Solo juegos" sin el juego en pantalla).
     pub fn black(&mut self, pts: i64) -> Result<()> {
-        if self.queue.len() >= IN_FLIGHT {
+        if self.queue.len() >= MAX_QUEUE {
             return Ok(());
         }
         if self.black.is_none() {
@@ -212,28 +272,40 @@ impl Converter {
     /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro se saltea.
     /// Si la imagen no cambió desde la última conversión (`version`), vuelve a mandar esa sin convertirla: el escritorio
     /// quieto o un juego a menos cuadros por segundo que el video no ocupan a la placa en cada cuadro.
-    pub fn convert(&mut self, pts: i64, version: u64) -> Result<()> {
-        if self.queue.len() >= IN_FLIGHT {
+    pub fn convert(&mut self, frame: &Frame, pts: i64, version: u64) -> Result<()> {
+        if self.queue.len() >= MAX_QUEUE {
             return Ok(());
         }
-        // El pool avanza solo al convertir: esa imagen sigue intacta hasta que se convierta otra encima.
-        if let Some((_, i)) = self.last.filter(|&(v, _)| v == version) {
+        // El pool avanza solo al convertir: esa imagen sigue intacta hasta que se convierta otra encima. Con la placa atrasada
+        // también se manda de nuevo, y la imagen de ahora se convierte en cuanto haya lugar.
+        let full = self.full();
+        if let Some((_, i)) = self.last.filter(|&(v, _)| full || v == version) {
             self.queue.push_back((Some(i), pts));
             return Ok(());
         }
+        let input = self.input(&frame.tex)?;
         let i = self.next;
         self.next = (self.next + 1) % self.pool.len();
-        let slot = &self.pool[i];
+        self.count += 1;
+        let slot = &mut self.pool[i];
         unsafe {
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input.clone())),
+                pInputSurface: ManuallyDrop::new(Some(input)),
                 ..Default::default()
             }];
             let r = self.vctx.VideoProcessorBlt(&self.vp, &slot.view, 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             r?;
-            self.context.End(&slot.done);
+            slot.reading = Some(frame.lease.clone());
+            match (&self.fence, &mut slot.done) {
+                (Some((f, c)), Done::Fence(n)) => {
+                    *n = self.count;
+                    c.Signal(f, self.count)?;
+                }
+                (_, Done::Query(q)) => self.context.End(&*q),
+                _ => {}
+            }
             // Que la GPU la empiece ya, no cuando se pregunte si terminó.
             self.context.Flush();
         }
@@ -244,27 +316,57 @@ impl Converter {
 
     /// El cuadro más viejo de la fila, si ya está escrito. Nunca entrega una imagen a medio convertir: hay encoders
     /// (sospecha con AMD) que la leen sin esperar a la conversión y graban cuadros vacíos (verdes).
-    pub fn ready(&self) -> Result<Option<Ready>> {
+    pub fn ready(&mut self) -> Result<Option<Ready>> {
         let Some(&(slot, pts)) = self.queue.front() else { return Ok(None) };
         // El negro se crea antes de ponerlo en la fila.
         let Some(i) = slot else { return Ok(self.black.clone().map(|tex| Ready { tex, pts, converted: false })) };
-        let s = &self.pool[i];
-        let mut done = BOOL(0);
-        let size = std::mem::size_of::<BOOL>() as u32;
-        unsafe { self.context.GetData(&s.done, Some(&mut done as *mut BOOL as *mut _), size, D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32)? };
-        Ok(done.as_bool().then(|| Ready { tex: s.tex.clone(), pts, converted: true }))
+        Ok(self.written(i)?.then(|| Ready { tex: self.pool[i].tex.clone(), pts, converted: true }))
+    }
+
+    /// La GPU ya terminó la conversión del lugar `i` del pool.
+    fn written(&mut self, i: usize) -> Result<bool> {
+        let s = &mut self.pool[i];
+        if s.reading.is_none() {
+            return Ok(true);
+        }
+        let done = match (&s.done, &self.fence) {
+            (Done::Fence(n), Some((f, _))) => unsafe { f.GetCompletedValue() >= *n },
+            (Done::Query(q), _) => {
+                let mut done = BOOL(0);
+                unsafe { self.context.GetData(q, Some(&mut done as *mut BOOL as *mut _), size_of::<BOOL>() as u32, 0)? };
+                done.as_bool()
+            }
+            _ => true,
+        };
+        if done {
+            s.reading = None;
+        }
+        Ok(done)
+    }
+
+    /// La última conversión sigue sin terminar.
+    pub fn converting(&mut self) -> Result<bool> {
+        match self.last {
+            Some((_, i)) => Ok(!self.written(i)?),
+            None => Ok(false),
+        }
     }
 
     /// Cuadros en la fila (mandados a convertir y todavía sin pasar al encoder).
-    #[cfg(feature = "devtools")]
     pub fn queued(&self) -> usize {
         self.queue.len()
     }
 
-    /// La fila está llena: el próximo `convert` o `black` saltea su cuadro.
-    #[cfg(feature = "devtools")]
+    /// Ya hay `IN_FLIGHT` imágenes en la fila (la GPU no terminó de convertirlas o el encoder no las pidió): el próximo
+    /// `convert` repite la última. Los cuadros que repiten una imagen están seguidos y cuentan una vez.
     pub fn full(&self) -> bool {
-        self.queue.len() >= IN_FLIGHT
+        let mut images = 0;
+        let mut prev = None;
+        for &(slot, _) in &self.queue {
+            images += (slot.is_some() && slot != prev) as usize;
+            prev = slot;
+        }
+        images >= IN_FLIGHT
     }
 
     /// Saca de la fila el cuadro que entregó `ready`.
@@ -274,8 +376,8 @@ impl Converter {
 
     /// Brillo promedio de la imagen capturada y de la convertida, para el log: muestra en qué paso se
     /// pierde la imagen si un clip sale negro o verde (verde = NV12 en ceros, sin escribir).
-    pub fn probe(&self, converted: &ID3D11Texture2D) -> String {
-        let src = self.read(&self.src, |d, m| {
+    pub fn probe(&self, captured: &ID3D11Texture2D, converted: &ID3D11Texture2D) -> String {
+        let src = self.read(captured, |d, m| {
             if d.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
                 return format!("formato {:?}", d.Format);
             }
@@ -318,6 +420,14 @@ impl Converter {
             s
         }
     }
+}
+
+/// None si Windows o el controlador no las tienen.
+fn fence(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Option<(ID3D11Fence, ID3D11DeviceContext4)> {
+    let d: ID3D11Device5 = device.cast().ok()?;
+    let mut f = None;
+    unsafe { d.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut f).ok()? };
+    Some((f?, context.cast().ok()?))
 }
 
 struct Mapped {

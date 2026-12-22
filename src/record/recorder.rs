@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use windows::Win32::Foundation::{FILETIME, HANDLE, HWND};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetPriorityClass, SetThreadPriority, HIGH_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 use super::audio::{self, Audio, AudioBuf, Source};
@@ -22,6 +24,7 @@ use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
 use super::encoder::{Bytes, Device, Encoder, Packet};
 use super::track::{self, Input, Track};
+use super::watch::{self, Beat};
 use super::{game, mux, screen};
 use crate::config::{CaptureMode, Config};
 use crate::editor::library::{clean_name, next_stem};
@@ -71,8 +74,8 @@ impl Recorder {
         });
         let (tx, rx) = mpsc::channel();
         let handle = std::thread::Builder::new()
-            .name("clippy-rec".into())
-            .spawn(move || thread_main(cfg, rx, notify))
+            .name("clippy-watch".into())
+            .spawn(move || watch::run(cfg, rx, notify, thread_main))
             .ok();
         Self { tx, handle }
     }
@@ -227,9 +230,14 @@ fn follow(cap: &mut Capture, target: &mut Target, pid: u32, window: HWND, frame_
 
 /// Cada cuánto se vuelve a intentar grabar después de un error.
 const RETRY: Duration = Duration::from_secs(3);
+/// Si se perdió la placa en medio de una grabación que venía andando, se reintenta más seguido durante `LOST_FOR`: el driver
+/// suele volver enseguida y cada segundo de espera falta en el clip.
+const LOST_RETRY: Duration = Duration::from_millis(100);
+const LOST_FOR: Duration = Duration::from_secs(5);
 
-fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
+fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify, beat: &Beat) {
     let _mf = Mf::init();
+    set_priority(HIGH_PRIORITY_CLASS);
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
@@ -238,9 +246,12 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     let mut failing = None;
     // Una vez que el encoder rechazó un tamaño que no es múltiplo de 16, se graba siempre alineado.
     let mut align = false;
-    loop {
+    // Hasta cuándo se reintenta seguido por haber perdido la placa.
+    let mut lost_until: Option<Instant> = None;
+    while beat.turn(false) {
         let mut untested = None;
-        match session(&mut cfg, &rx, &notify, &mut target, &mut failing, align, &mut untested) {
+        let begun = Instant::now();
+        match session(&mut cfg, &rx, &notify, &mut target, &mut failing, align, &mut untested, beat) {
             Ok(End::Stop) => break,
             Ok(End::Restart(m)) => target.monitor = Some(m),
             Ok(End::Lost { on, back }) => {
@@ -258,15 +269,20 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
             }
             Err(e) => {
                 target.monitor = None;
+                // Si se pierde apenas vuelve a empezar, se sigue con la espera de siempre.
+                if e.is::<DeviceLost>() && begun.elapsed() > LOST_FOR {
+                    lost_until = Some(Instant::now() + LOST_FOR);
+                }
+                let quick = lost_until.is_some_and(|t| Instant::now() < t);
                 let msg = e.to_string();
                 // Si se perdió la placa ya se anotó por qué: se vuelve a grabar con otro dispositivo sin avisar (si no
                 // arranca, eso sí se avisa).
-                if !e.is::<DeviceLost>() && failing.as_ref() != Some(&msg) {
+                if !quick && !e.is::<DeviceLost>() && failing.as_ref() != Some(&msg) {
                     log(&format!("error de captura: {e:?} (se reintenta cada {} s)", RETRY.as_secs()));
                     notify(Event::Error(msg.clone()));
                     failing = Some(msg);
                 }
-                match rx.recv_timeout(RETRY) {
+                match rx.recv_timeout(if quick { LOST_RETRY } else { RETRY }) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(Cmd::Update(c)) => cfg = c,
                     Ok(Cmd::Save(_)) => {
@@ -281,6 +297,15 @@ fn thread_main(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify) {
     }
     // En pausa (o antes de volver a empezar con otros ajustes) los buffers ya se soltaron.
     give_back_memory();
+}
+
+/// Prioridad del proceso frente a los demás programas. Con el procesador al 100 % no alcanza con subir la del hilo de
+/// grabación: también lo frenan los hilos del encoder y del controlador de la placa, que no son de Clippy. Grabando con la
+/// placa usan menos del 1 % del procesador, así que al juego no le sacan nada.
+fn set_priority(class: PROCESS_CREATION_FLAGS) {
+    if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), class) } {
+        log(&format!("no se pudo cambiar la prioridad del proceso: {e}"));
+    }
 }
 
 /// Le devuelve a Windows la memoria que los heaps del proceso tienen libre. El heap se queda con lo que se suelta para
@@ -470,6 +495,15 @@ impl AudioState {
 /// Cada cuánto se revisa qué monitor grabar (100 ns).
 const AIM_EVERY: i64 = 2_500_000;
 
+/// Cuánto se espera la imagen de un cuadro si la pantalla se está moviendo y todavía no llegó, y cada cuánto se mira (100 ns).
+/// Medio cuadro a 60 fps: queda tiempo para convertirla antes del siguiente.
+const IMAGE_WAIT: i64 = 80_000;
+const IMAGE_CHECK: i64 = 10_000;
+
+/// Con más de un cuadro en la fila, cada cuánto se le ofrece el siguiente al encoder (100 ns). Pide de a uno: si solo se mirara
+/// una vez por cuadro, un atraso no se recuperaría nunca.
+const CATCH_UP: i64 = 20_000;
+
 /// Cuánto después de empezar a convertir un monitor se controla la imagen para el log (100 ns).
 const PROBE_AFTER: i64 = 20_000_000;
 
@@ -481,6 +515,7 @@ fn align16((w, h): (u32, u32)) -> (u32, u32) {
 /// `failing`: el error que se avisó; se olvida al volver a grabar.
 /// `align`: grabar a un tamaño múltiplo de 16. `untested`: el tamaño del video mientras el encoder todavía no
 /// entregó ningún cuadro (None hasta que se configura y otra vez cuando codifica).
+#[allow(clippy::too_many_arguments)]
 fn session(
     cfg: &mut Config,
     rx: &Receiver<Cmd>,
@@ -489,6 +524,7 @@ fn session(
     failing: &mut Option<String>,
     align: bool,
     untested: &mut Option<(u32, u32)>,
+    beat: &Beat,
 ) -> Result<End> {
     let begun = std::time::Instant::now();
     let mut game = game::Detector::default();
@@ -496,7 +532,7 @@ fn session(
     // Qué monitor grabar: el elegido en los ajustes; en automático, el del juego; si no hay juego, el de la ventana
     // activa; si no, el principal.
     let chosen = screen::find(&cfg.monitor);
-    let mut cap = Capture::new(chosen.or(target.monitor).or_else(|| game.monitor()).or_else(game::active_monitor), &target.lost_on)?;
+    let mut cap = Capture::new(chosen.or(target.monitor).or_else(|| game.monitor()).or_else(game::active_monitor), &target.lost_on, &beat.dup)?;
     cap.set_cursor(cfg.cursor_on());
     let mut size = cfg.video_size((cap.width, cap.height));
     if align {
@@ -504,6 +540,8 @@ fn session(
     }
     // Si ni se pudo configurar (no hay encoder, otra placa), no es por el tamaño: se avisa como siempre.
     let mut enc = Encoder::new(&cap.device, cap.luid, size.0, size.1, cfg.fps.max(1), cfg.codec, cfg.bitrate_mbps)?;
+    // El encoder por procesador compite con el juego: va a la par de los demás programas.
+    set_priority(if enc.device() == Device::Cpu { NORMAL_PRIORITY_CLASS } else { HIGH_PRIORITY_CLASS });
     // El encoder por procesador puede pedir menos que lo elegido.
     let (w, h, fps) = (enc.width, enc.height, enc.fps);
     let frame_dur = 10_000_000i64 / fps as i64;
@@ -557,7 +595,8 @@ fn session(
     #[cfg(feature = "devtools")]
     let mut perf = crate::perf::Loop::default();
 
-    loop {
+    // Si mientras estuvo colgado se lo reemplazó, termina sin tocar nada más.
+    while beat.turn(true) {
         #[cfg(feature = "devtools")]
         let woke = now_100ns();
         loop {
@@ -703,7 +742,15 @@ fn session(
         // En "Solo juegos" sin el juego a la vista el video va en negro: no se copia una pantalla que se descartaría.
         // La primera imagen sí hace falta, para preparar la conversión.
         if visible || conv.is_none() {
+            let before = cap.version;
             cap.poll(now)?;
+            // Con la placa ocupada la imagen puede llegar unos ms después: se la espera en vez de repetir la anterior.
+            let mut at = now;
+            while cap.version == before && cap.moving(at) && at - now < IMAGE_WAIT {
+                timer.sleep(IMAGE_CHECK);
+                at = now_100ns() - t0;
+                cap.poll(at)?;
+            }
         }
         if let Some(f) = &cap.latest {
             if !conv.as_ref().is_some_and(|c| c.is_for(f)) {
@@ -741,30 +788,20 @@ fn session(
                 perf.missed((pts - next_frame) / frame_dur);
             }
             if let Some(c) = conv.as_mut() {
-                // Al encoder, en orden, los cuadros que la GPU ya terminó de convertir (sin esperarla: con el juego al
-                // 100 % la conversión queda en la cola detrás de sus cuadros). Si el encoder está ocupado, esperan.
-                while enc.pending_input > 0 {
-                    let Some(r) = cap.check(c.ready())? else {
-                        #[cfg(feature = "devtools")]
-                        if c.queued() > 0 {
-                            perf.gpu_late();
-                        }
-                        break;
-                    };
-                    if r.converted && probe_at.is_some_and(|t| now >= t) {
-                        probe_at = None;
-                        log(&c.probe(&r.tex));
-                    }
-                    #[cfg(feature = "devtools")]
-                    if reject {
-                        anyhow::bail!("encoder de prueba: {w}x{h} no es múltiplo de 16 (0x80004005)");
-                    }
-                    #[cfg(feature = "devtools")]
-                    let fed_at = now_100ns() - t0;
-                    cap.check(enc.feed(&r.tex, r.pts, frame_dur))?;
-                    #[cfg(feature = "devtools")]
-                    perf.fed(r.pts, fed_at);
-                    c.pop();
+                #[cfg(feature = "devtools")]
+                if reject && c.queued() > 0 {
+                    anyhow::bail!("encoder de prueba: {w}x{h} no es múltiplo de 16 (0x80004005)");
+                }
+                let fed = feed(&cap, c, &mut enc, frame_dur, #[cfg(feature = "devtools")] (&mut perf, t0))?;
+                if let (Some(tex), Some(f), true) = (fed, &cap.latest, probe_at.is_some_and(|t| now >= t)) {
+                    probe_at = None;
+                    log(&c.probe(&f.tex, &tex));
+                }
+                let late = cap.check(c.converting())?;
+                cap.gpu_late(late, now);
+                #[cfg(feature = "devtools")]
+                if enc.pending_input > 0 && c.queued() > 0 {
+                    perf.gpu_late();
                 }
                 #[cfg(feature = "devtools")]
                 {
@@ -780,7 +817,9 @@ fn session(
                 if visible {
                     // Con un juego, nunca: muchos dibujan su propio cursor y el de Windows queda quieto en el medio.
                     cap.draw_cursor(au.game.pid().is_none());
-                    cap.check(c.convert(pts, cap.version))?;
+                    if let Some(f) = &cap.latest {
+                        cap.check(c.convert(f, pts, cap.version))?;
+                    }
                 } else {
                     cap.check(c.black(pts))?;
                 }
@@ -801,8 +840,44 @@ fn session(
             let audio = au.game_ch.buf.bytes() + au.desktop.buf.bytes() + au.mic.buf.bytes() + au.track.as_ref().map_or(0, |t| t.bytes());
             (mb(video), packets.len(), mb(audio))
         });
-        timer.sleep(next_frame - (now_100ns() - t0));
+        loop {
+            let left = next_frame - (now_100ns() - t0);
+            let Some(c) = conv.as_mut().filter(|c| c.queued() > 1 && left > CATCH_UP) else {
+                timer.sleep(left);
+                break;
+            };
+            timer.sleep(CATCH_UP);
+            cap.check(enc.poll(&mut out))?;
+            feed(&cap, c, &mut enc, frame_dur, #[cfg(feature = "devtools")] (&mut perf, t0))?;
+        }
     }
+    Ok(End::Stop)
+}
+
+/// Le pasa al encoder, en orden, los cuadros que pide y que la GPU ya terminó de convertir (sin esperarla: con el juego al
+/// 100 % la conversión queda en la cola detrás de sus cuadros). Si el encoder está ocupado, esperan. Devuelve la última
+/// imagen convertida que le pasó.
+fn feed(
+    cap: &Capture,
+    conv: &mut Converter,
+    enc: &mut Encoder,
+    frame_dur: i64,
+    #[cfg(feature = "devtools")] (perf, t0): (&mut crate::perf::Loop, i64),
+) -> Result<Option<ID3D11Texture2D>> {
+    let mut last = None;
+    while enc.pending_input > 0 {
+        let Some(r) = cap.check(conv.ready())? else { break };
+        #[cfg(feature = "devtools")]
+        let fed_at = now_100ns() - t0;
+        cap.check(enc.feed(&r.tex, r.pts, frame_dur))?;
+        #[cfg(feature = "devtools")]
+        perf.fed(r.pts, fed_at);
+        conv.pop();
+        if r.converted {
+            last = Some(r.tex);
+        }
+    }
+    Ok(last)
 }
 
 /// Junta en un bloque cada GOP que se cerró con uno de los últimos `added` paquetes (un fotograma clave nuevo cierra
