@@ -10,6 +10,9 @@
 //!   anota cada segundo en el log cuántas imágenes llegan y cuántas son del juego.
 //! - `--test-soak <minutos> <carpeta> [escenario] [segundos entre clips]`: graba un rato largo midiéndose a sí mismo y
 //!   escribe un informe de rendimiento y fugas (ver `perf`).
+//!   Con `CLIPPY_TEST_FREEZE=<segundos>`, a esos segundos el hilo de grabación queda colgado para siempre.
+//! - `--test-bench <carpeta> [segundos] [escenarios]`: corre la grabadora en varias situaciones, una por una, y las compara
+//!   (ver `bench`). `--test-scene` es la imagen que se graba y `--test-gpu-hang` cuelga la placa (ver `bench::scene`).
 //! - `--test-restart [vueltas] <carpeta>`: arranca y cierra la grabadora varias veces en el mismo proceso y cuenta los
 //!   hilos y handles que quedan después de cada vuelta (ver `perf::restart`).
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.
@@ -29,6 +32,51 @@ use std::time::Duration;
 
 use crate::record::{audio, clock};
 
+/// Una ventana sin bordes de `w`x`h` arriba a la izquierda, como la de un juego. Con `front`, queda adelante.
+pub fn game_window(w: u32, h: u32, front: bool) -> windows::Win32::Foundation::HWND {
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(h, m, wp, lp) }
+    }
+    unsafe {
+        let inst = GetModuleHandleW(None).unwrap();
+        let class = w!("ClippyPruebaPantallaCompleta");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, ..Default::default() });
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, class, WS_POPUP | WS_VISIBLE, 0, 0, w as i32, h as i32, None, None, inst, None).unwrap();
+        // Windows no deja tomar el foco a un programa abierto desde atrás: un Alt suelto se lo permite (como un juego que
+        // se abre desde su launcher).
+        if front {
+            keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        let _ = SetForegroundWindow(hwnd);
+        hwnd
+    }
+}
+
+/// Atiende los mensajes pendientes de las ventanas de este hilo.
+pub fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Tamaño del monitor principal.
+pub fn screen_size() -> (u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32) }
+}
+
 /// Devuelve el código de salida si `args` pide un modo de prueba.
 pub fn run(args: &[String]) -> Option<i32> {
     let at = |flag: &str| args.iter().position(|a| a == flag);
@@ -43,6 +91,15 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     if let Some(i) = at("--test-soak") {
         return Some(crate::perf::soak(&args[i + 1..]));
+    }
+    if let Some(i) = at("--test-bench") {
+        return Some(crate::bench::run(&args[i + 1..]));
+    }
+    if let Some(i) = at(crate::bench::scene::ARG) {
+        return Some(crate::bench::scene::run(&args[i + 1..]));
+    }
+    if at(crate::bench::scene::HANG_ARG).is_some() {
+        return Some(crate::bench::scene::hang_gpu());
     }
     if let Some(i) = at("--test-restart") {
         return Some(crate::perf::restart(&args[i + 1..]));
@@ -169,18 +226,13 @@ fn test_mode(args: &[String]) -> i32 {
 }
 
 fn test_fullscreen(args: &[String]) -> i32 {
-    use windows::core::w;
-    use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::HMODULE;
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Dxgi::*;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        unsafe { DefWindowProcW(h, m, wp, lp) }
-    }
     let size = args.first().and_then(|s| s.split_once('x')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
     let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
     // Con "sinbordes", una ventana sin bordes que tapa justo el monitor principal (al tamaño de su escritorio, no de
@@ -189,27 +241,15 @@ fn test_fullscreen(args: &[String]) -> i32 {
     // (para `--test-hook`).
     let small = args.iter().any(|a| a == "chica");
     let borderless = small || args.iter().any(|a| a == "sinbordes");
-    let screen = || unsafe { (GetSystemMetrics(SM_CXSCREEN) as u32, GetSystemMetrics(SM_CYSCREEN) as u32) };
     let (w, h): (u32, u32) = if small {
         (640, 360)
     } else if borderless {
-        screen()
+        screen_size()
     } else {
         size.unwrap_or((1920, 1080))
     };
     unsafe {
-        let inst = GetModuleHandleW(None).unwrap();
-        let class = w!("ClippyPruebaPantallaCompleta");
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: class, ..Default::default() });
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, class, WS_POPUP | WS_VISIBLE, 0, 0, w as i32, h as i32, None, None, inst, None).unwrap();
-        // Windows no deja tomar el foco a un programa abierto desde atrás: un Alt suelto se lo permite (como un juego que
-        // se abre desde su launcher).
-        if !small {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
-            keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
-            keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
-        }
-        let _ = SetForegroundWindow(hwnd);
+        let hwnd = game_window(w, h, !small);
         if args.iter().any(|a| a == "oculto") {
             println!("no se deja capturar: {:?}", SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE));
         }
@@ -257,11 +297,7 @@ fn test_fullscreen(args: &[String]) -> i32 {
         let start = std::time::Instant::now();
         let mut frame = 0u64;
         while start.elapsed() < Duration::from_secs(secs) {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            pump_messages();
             let secs_in = start.elapsed().as_secs_f32();
             let want_out = alttab && secs_in > 3.0 && secs_in % 6.0 >= 4.0;
             if want_out != out {

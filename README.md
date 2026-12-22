@@ -38,9 +38,12 @@ Solo con `--features devtools`:
 
 | Argumentos | Qué hace |
 | --- | --- |
-| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo. |
+| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo; con `CLIPPY_TEST_FREEZE=<seg>`, el hilo de grabación queda colgado para siempre. |
 | `--test-fullscreen <ancho>x<alto> <seg> [alttab]` | Un juego de mentira en pantalla completa exclusiva (cambia el modo de video, como una resolución estirada); con `alttab`, sale y vuelve cada 6 s. Corré una copia del exe con otro nombre para que cuente como juego. |
 | `--test-soak <minutos> <carpeta> [escenario\|-] [segundos entre clips]` | Graba un rato largo midiéndose a sí misma y deja un informe de rendimiento y fugas (ver [Medir el rendimiento](#medir-el-rendimiento)). |
+| `--test-bench <carpeta> [segundos] [escenarios]` | Corre la grabadora en varias situaciones, una por una (un video, la placa al 100 %, el procesador al 100 %, fallas de la placa), y las compara en una tabla (ver [Benchmarks](#benchmarks)). |
+| `--test-scene <seg> [ms=<n>] [fps=<n>] [pasadas=<n>] [vram] [cpu] [oculto] [chica]` | La imagen que graban los benchmarks: cambia entera en cada cuadro y ocupa la placa lo que se le pida (`ms` por cuadro; sin `fps`, al 100 %). Corré una copia del exe con otro nombre para que cuente como juego. |
+| `--test-gpu-hang` | Cuelga la placa hasta que Windows corta a este proceso (unos 5 s): congela la pantalla y puede cerrar otros programas. |
 | `--test-mic` | Cuánto audio entrega cada micrófono en 3 s. |
 | `--test-download` | Descarga la versión publicada como el botón "Actualizar". |
 | `--test-export`, `--test-frame`, `--test-strip` | Pruebas del editor (ver `src/editor/devtools.rs`). |
@@ -48,12 +51,49 @@ Solo con `--features devtools`:
 
 ## Medir el rendimiento
 
-Hay dos formas de medir. Las dos son solo para Windows.
+Hay tres formas de medir. Las tres son solo para Windows.
 
+- **`--test-bench`**: corre la grabadora en varias situaciones, incluida la placa al 100 %, y las compara. Es lo primero
+  para saber si algo la frena.
 - **`--test-soak`**: la grabadora se mide a sí misma mientras graba y busca fugas. Es la completa, pero solo existe en el
   exe con `devtools`.
 - **`tools\medir.ps1`**: mide desde afuera al Clippy que ya tenés abierto. Sirve con cualquier versión, también con las
   anteriores a `--test-soak`, para comparar.
+
+### Benchmarks
+
+Con un exe con `devtools` (ver más abajo cómo conseguirlo), en Git Bash y en una carpeta nueva:
+
+```bash
+target/fast/clippy.exe --test-bench "$TEMP/clippy-bench/prueba1" > bench.txt 2>&1
+```
+
+Tarda unos 50 segundos por escenario (12 minutos la suite entera) y **tapa la pantalla**: no uses la PC mientras corre. Esc en la escena la corta y queda lo
+que ya se midió. Conviene cerrar tu Clippy antes.
+
+| Escenario | Qué prueba |
+| --- | --- |
+| `escritorio` | El escritorio, sin nada en movimiento. |
+| `video`, `video-hevc`, `video-sin-encoder` | Un video a pantalla completa que cambia entero en cada cuadro: en H.264, en H.265 y con el encoder por procesador. |
+| `juego` | Un juego a 60 fps que usa cerca del 60 % de la placa. |
+| `gpu-100`, `gpu-100-pesado`, `gpu-100-vram`, `gpu-100-hook` | La placa al 100 %: cuadros cortos, cuadros largos (30 fps), además con la memoria de video llena, y grabando con el hook de OBS. |
+| `cpu-100`, `todo-100` | El procesador al 100 %, y las dos cosas. |
+| `placa-perdida`, `hilo-colgado` | Fallas simuladas adentro de la grabadora: se pierde la placa, o el hilo de grabación queda colgado. |
+| `cuelgue-placa`, `cuelgue-placa-hook` | Otro programa cuelga la placa de verdad, grabando el monitor o con el hook de OBS. Solo corren si se piden: congelan la pantalla unos segundos y pueden cerrar otros programas. Guardá lo que tengas abierto. No es un reinicio completo del driver: Clippy no pierde la placa (eso lo simula `placa-perdida`). |
+
+Opciones, en este orden: cuántos segundos graba cada uno (40; con menos no se llega a llenar el buffer de 30 s) y cuáles
+correr, separados por comas: `--test-bench <carpeta> 40 video,gpu-100`.
+
+Un escenario que no llegó a probar lo que dice (la placa no llegó al 100 %, la grabadora no vio la escena) sale como
+`NO VALE`, con el motivo. Las fugas no se buscan acá: para eso está `--test-soak`.
+
+Deja `bench.md` (la tabla), `bench.json` y una carpeta por escenario con su informe, su `clippy.log` y su último clip. Qué mirar:
+- **Freno más largo**: el rato más largo sin cuadros nuevos en el video, y si la grabación volvió sola.
+- **Cuadros sin grabar** e **imágenes nuevas/s**: con menos imágenes nuevas que fps grabados, el video repite cuadros. En
+  `escritorio` es normal.
+- **Placa total**: con una NVIDIA la da su driver. En otras placas sale de los contadores de Windows, que con la programación
+  de GPU acelerada por hardware pueden contar de menos.
+- **fps de la escena sin → con Clippy**: cuánto le saca Clippy a un juego.
 
 ### Con Claude Code (lo más simple)
 
@@ -227,6 +267,7 @@ src/
     status.rs      recorder.json: con qué graba y por qué no puede (lo lee la ventana principal)
     autostart.rs   inicio con Windows (HKCU\...\Run)
     keys.rs        nombres de teclas Win32
+  bench/           benchmarks: los escenarios y la escena que se graba (solo con devtools)
   record/          grabación
     recorder.rs    hilo de grabación: captura -> encoder -> buffer -> guardar
     game.rs        qué es "el juego" (ventana en pantalla completa), para video y audio

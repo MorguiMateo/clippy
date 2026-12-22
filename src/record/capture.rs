@@ -483,6 +483,8 @@ impl Capture {
         if test_lost(now) {
             return Err(self.lost("prueba CLIPPY_TEST_LOST", &"sin error"));
         }
+        #[cfg(feature = "devtools")]
+        test_freeze(now);
         if let Some(h) = &mut self.hook {
             match h.poll() {
                 // La textura del hook tiene siempre la última imagen del juego: se copia en cada cuadro del video.
@@ -633,6 +635,19 @@ fn test_lost(now: i64) -> bool {
     static DONE: AtomicBool = AtomicBool::new(false);
     let at = std::env::var("CLIPPY_TEST_LOST").ok().and_then(|s| s.parse::<i64>().ok());
     at.is_some_and(|s| now >= s * 10_000_000) && !DONE.swap(true, Ordering::Relaxed)
+}
+
+/// Prueba (CLIPPY_TEST_FREEZE=<segundos>): a esos segundos de grabar, el hilo de grabación no vuelve más de una llamada a
+/// la placa, como puede pasar después de un reinicio del driver.
+#[cfg(feature = "devtools")]
+fn test_freeze(now: i64) {
+    let at = std::env::var("CLIPPY_TEST_FREEZE").ok().and_then(|s| s.parse::<i64>().ok());
+    if at.is_some_and(|s| now >= s * 10_000_000) {
+        log("prueba CLIPPY_TEST_FREEZE: el hilo de grabación queda colgado");
+        loop {
+            std::thread::park();
+        }
+    }
 }
 
 /// Prueba: cuántas veces se creó la captura (la primera sesión es la que se traba con `CLIPPY_TEST_STALL`).

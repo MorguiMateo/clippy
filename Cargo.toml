@@ -79,4 +79,4 @@ incremental = true
 
 [features]
 # Modos de prueba sin ventana (--test, --test-export, ...). No van en el exe publicado.
-devtools = []
+devtools = ["windows/Win32_System_Power"]

@@ -8,6 +8,18 @@ description: Medir y evaluar el rendimiento de la grabadora de Clippy en Windows
 La grabadora se mide a sí misma con `--test-soak`: graba como en el uso real, guarda un clip cada tanto y cada segundo
 anota lo que usa. Al final busca fugas y deja un veredicto. Todo es solo de Windows y del build con `devtools`.
 
+## Varias situaciones de una vez
+
+Para saber cómo anda en general, si la placa al 100 % la frena o si un cambio empeoró algún caso, empezá por
+`--test-bench <carpeta> [segundos] [escenarios]` (README, "Benchmarks"): corre `--test-soak` en cada situación, con su escena, y
+deja la tabla en `bench.md`. Tapa la pantalla unos 50 s por escenario: avisale al usuario antes.
+
+- `cuelgue-placa` y `cuelgue-placa-hook` cuelgan la placa de verdad: solo si el usuario lo aprueba en el momento, con lo
+  suyo guardado y su Clippy cerrado.
+- `placa-perdida` y `hilo-colgado` son fallas inyectadas: que `hilo-colgado` se frene no es un hallazgo, muestra si la grabadora
+  sabe salir de eso.
+- Para comparar dos versiones, corré la suite con cada exe y compará los `bench.json`.
+
 ## 1. Preparar
 
 - Compilá en el `target/` de este worktree: `cargo build --profile fast --features devtools`.
@@ -80,6 +92,13 @@ El exe sale con 0 si todo está bien, con 3 si hay algo para revisar y con 1 si 
   - `al_cerrar`: hilos y handles que quedaron después de cerrar la grabadora. Antes de medir, el soak hace una vuelta de
     calentamiento de 5 s con un clip (en `calentamiento\`, no cuenta entre los clips de la corrida), así que lo que
     Windows carga una sola vez (las DLL de Media Foundation y del encoder, ~95 handles) ya no aparece.
+- **Frenos** (`frenos`): los ratos de más de medio segundo sin ningún cuadro nuevo en el encoder, cuándo, cuánto y si la
+  grabación volvió sola. `hilo_colgado`: el hilo de grabación no terminó al cerrar. `cuadros_sin_grabar`: los que faltan en
+  toda la corrida.
+- **Imágenes nuevas** (`imagenes_nuevas`): si la pantalla cambia todo el tiempo y son menos que `fps_real`, el video repite
+  cuadros: la captura no los recibió, aunque el encoder sí haya tenido los suyos.
+- **Placa total**: `gpu_total_nvidia_pct` (el driver) antes que `gpu_total_3d_pct` (los contadores de Windows, que con la
+  programación de GPU acelerada por hardware cuentan de menos: 40 % con la placa al 99 %).
 - **Tirones** (`tirones`): los segundos con menos del 90 % de los cuadros al encoder, cuándo fueron y la causa que más
   se repitió en esos segundos. Lo cuenta el hilo de grabación en cada vuelta (`gpu_late`, `encoder_busy`, `dropped` en
   `perf.jsonl`):

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{s, w, Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HMODULE};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32};
@@ -36,6 +36,7 @@ use windows::Win32::System::Threading::{
     GR_USEROBJECTS,
 };
 
+use crate::record::clock::now_100ns;
 use crate::record::recorder::{Event, Notify, Recorder};
 
 // --- Lo que cuenta el hilo de grabación ----------------------------------------------------------------------------
@@ -47,6 +48,8 @@ pub struct Rec {
     pub fps: u32,
     /// Cuadros que recibió el encoder.
     pub fed: u32,
+    /// Imágenes nuevas entre esos cuadros: si la pantalla cambia todo el tiempo y son menos que `fed`, el video repite.
+    pub fresh: u32,
     /// Cuadros salteados porque el hilo se despertó tarde.
     pub missed: u32,
     /// Por qué no llegaron cuadros al encoder (vueltas en este segundo):
@@ -80,8 +83,53 @@ pub struct Save {
     pub mp4_ms: u64,
 }
 
-static REC: Mutex<Option<Rec>> = Mutex::new(None);
+/// El último segundo publicado y cuándo.
+static REC: Mutex<Option<(Instant, Rec)>> = Mutex::new(None);
 static SAVES: Mutex<Vec<Save>> = Mutex::new(Vec::new());
+
+/// Sin publicar por más de esto, el hilo de grabación está colgado o volviendo a empezar (publica una vez por segundo).
+const SILENCE: Duration = Duration::from_millis(2500);
+
+/// El hilo de grabación dejó de publicar.
+fn silent() -> bool {
+    REC.lock().unwrap().as_ref().is_some_and(|(at, _)| at.elapsed() >= SILENCE)
+}
+
+/// El último segundo del hilo de grabación. Si dejó de publicar, uno sin cuadros: repetir el último taparía el freno.
+fn last_second() -> Option<Rec> {
+    let (_, r) = REC.lock().unwrap().clone()?;
+    if !silent() {
+        return Some(r);
+    }
+    Some(Rec { fps: r.fps, video_mb: r.video_mb, packets: r.packets, audio_mb: r.audio_mb, ..Default::default() })
+}
+
+/// Los cuadros que recibió el encoder en toda la corrida, aunque la captura haya vuelto a empezar (tiempos en 100 ns).
+#[derive(Default)]
+struct Feed {
+    first: i64,
+    last: i64,
+    count: u64,
+    /// (desde, hasta) de cada rato de más de `FREEZE` sin cuadros.
+    gaps: Vec<(i64, i64)>,
+}
+
+static FEED: Mutex<Option<Feed>> = Mutex::new(None);
+
+/// Medio segundo sin cuadros nuevos ya se ve como un freno en el clip.
+const FREEZE: i64 = 5_000_000;
+
+impl Feed {
+    fn add(&mut self, now: i64) {
+        if self.count == 0 {
+            self.first = now;
+        } else if now - self.last > FREEZE {
+            self.gaps.push((self.last, now));
+        }
+        self.last = now;
+        self.count += 1;
+    }
+}
 
 /// Lo llama el hilo que guarda cada clip.
 pub fn saved(held_ms: u64, mix_ms: u64, mp4_ms: u64) {
@@ -93,6 +141,9 @@ pub fn saved(held_ms: u64, mix_ms: u64, mp4_ms: u64) {
 pub struct Loop {
     since: i64,
     fed: u32,
+    fresh: u32,
+    /// La versión de la imagen (`Capture::version`) del último cuadro.
+    version: u64,
     missed: u32,
     gpu_late: u32,
     encoder_busy: u32,
@@ -111,6 +162,7 @@ pub struct Loop {
 impl Loop {
     pub fn fed(&mut self, pts: i64, now: i64) {
         self.fed += 1;
+        FEED.lock().unwrap().get_or_insert_with(Feed::default).add(now_100ns());
         if self.fed_at.len() >= 128 {
             self.fed_at.pop_front();
         }
@@ -131,6 +183,12 @@ impl Loop {
             let (_, at) = self.fed_at.pop_front().unwrap();
             self.enc_lat_max = self.enc_lat_max.max(now - at);
         }
+    }
+
+    /// La imagen de este cuadro: cuenta si es nueva.
+    pub fn image(&mut self, version: u64) {
+        self.fresh += (version != self.version) as u32;
+        self.version = version;
     }
 
     pub fn missed(&mut self, frames: i64) {
@@ -160,9 +218,10 @@ impl Loop {
         }
         let (video_mb, packets, audio_mb) = buffers();
         let ms = |t: i64| t as f64 / 10_000.0;
-        *REC.lock().unwrap() = Some(Rec {
+        let rec = Rec {
             fps,
             fed: self.fed,
+            fresh: self.fresh,
             missed: self.missed,
             gpu_late: self.gpu_late,
             encoder_busy: self.encoder_busy,
@@ -176,9 +235,10 @@ impl Loop {
             enc_max_frame_bytes: self.enc_max_frame_bytes,
             enc_max_frame_key: self.enc_max_frame_key,
             enc_lat_max_ms: ms(self.enc_lat_max),
-        });
+        };
+        *REC.lock().unwrap() = Some((Instant::now(), rec));
         let fed_at = std::mem::take(&mut self.fed_at);
-        *self = Loop { since: now, fed_at, ..Default::default() };
+        *self = Loop { since: now, version: self.version, fed_at, ..Default::default() };
     }
 }
 
@@ -209,6 +269,8 @@ struct Sample {
     /// Uso total de la placa de todos los procesos (%): motor 3D y encoder.
     gpu_total_3d: f64,
     gpu_total_encoder: f64,
+    /// Uso total de la placa según el driver de NVIDIA (%), si es una NVIDIA (ver `Nvml`).
+    gpu_total_nvidia: Option<f64>,
     /// Se estaba guardando un clip.
     guardando: bool,
     rec: Option<Rec>,
@@ -223,6 +285,7 @@ struct Meter {
     own: u64,
     adapters: Vec<IDXGIAdapter3>,
     gpu: Option<Gpu>,
+    nvml: Option<Nvml>,
 }
 
 fn ticks(f: FILETIME) -> u64 {
@@ -281,6 +344,7 @@ impl Meter {
             own,
             adapters,
             gpu: Gpu::open(),
+            nvml: Nvml::open(),
         }
     }
 
@@ -330,8 +394,9 @@ impl Meter {
             gpu_otros: g[4],
             gpu_total_3d,
             gpu_total_encoder,
+            gpu_total_nvidia: self.nvml.as_ref().and_then(Nvml::usage),
             guardando,
-            rec: REC.lock().unwrap().clone(),
+            rec: last_second(),
         }
     }
 }
@@ -513,6 +578,51 @@ impl Drop for Gpu {
     }
 }
 
+/// El uso de la placa que da el driver de NVIDIA, el mismo de `nvidia-smi`. Con la programación de GPU acelerada por hardware
+/// los contadores de Windows (`Gpu`) cuentan de menos: con una RTX 3080 Ti al 99 % llegan a mostrar 40 %. La DLL viene con
+/// el driver.
+struct Nvml {
+    devices: Vec<*mut std::ffi::c_void>,
+    usage: NvmlUsage,
+}
+
+/// nvmlDeviceGetUtilizationRates(placa, [uso de la placa, uso del bus de memoria]).
+type NvmlUsage = unsafe extern "C" fn(*mut std::ffi::c_void, *mut [u32; 2]) -> i32;
+
+impl Nvml {
+    fn open() -> Option<Nvml> {
+        use std::ffi::c_void;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        unsafe {
+            let lib = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(GetProcAddress(lib, s!("nvmlInit_v2"))?);
+            let count: unsafe extern "C" fn(*mut u32) -> i32 = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetCount_v2"))?);
+            let device: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32 =
+                std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetHandleByIndex_v2"))?);
+            let usage: NvmlUsage = std::mem::transmute(GetProcAddress(lib, s!("nvmlDeviceGetUtilizationRates"))?);
+            let mut n = 0;
+            if init() != 0 || count(&mut n) != 0 {
+                return None;
+            }
+            let handle = |i| {
+                let mut d = std::ptr::null_mut();
+                (device(i, &mut d) == 0).then_some(d)
+            };
+            let devices: Vec<_> = (0..n).filter_map(handle).collect();
+            (!devices.is_empty()).then_some(Nvml { devices, usage })
+        }
+    }
+
+    /// La placa más ocupada (%).
+    fn usage(&self) -> Option<f64> {
+        let one = |&d: &*mut std::ffi::c_void| {
+            let mut u = [0u32; 2];
+            (unsafe { (self.usage)(d, &mut u) } == 0).then_some(u[0] as f64)
+        };
+        self.devices.iter().filter_map(one).reduce(f64::max)
+    }
+}
+
 // --- La prueba -------------------------------------------------------------------------------------------------------
 
 pub fn soak(args: &[String]) -> i32 {
@@ -529,21 +639,29 @@ pub fn soak(args: &[String]) -> i32 {
         return 1;
     }
     let cfg = crate::devtools::test_config(dir.clone(), scenario);
-    let warmup = cfg.seconds as f64 + 15.0;
+    // Hasta que se llena el buffer y se estabiliza. Una corrida corta igual deja un cuarto para medir el consumo.
+    let warmup = (cfg.seconds as f64 + 15.0).min(minutes * 60.0 * 0.75);
     let mut meter = Meter::new();
     // Una vuelta corta antes de medir: lo que Windows carga una sola vez (las DLL de Media Foundation y del encoder de
     // la placa, ~95 handles) ya queda cargado, y `al_cerrar` muestra solo lo que deja la grabadora. Su clip va aparte.
-    let mut first = cfg.clone();
-    first.output_dir = dir.join("calentamiento");
-    let _ = std::fs::create_dir_all(&first.output_dir);
-    println!("calentamiento: grabadora 5 s y un clip ({})", if session_once(&first, 5) { "guardado" } else { "NO guardado" });
+    // En una corrida corta no se buscan fugas: no hace falta.
+    if minutes >= 2.0 {
+        let mut first = cfg.clone();
+        first.output_dir = dir.join("calentamiento");
+        let _ = std::fs::create_dir_all(&first.output_dir);
+        println!("calentamiento: grabadora 5 s y un clip ({})", if session_once(&first, 5) { "guardado" } else { "NO guardado" });
+    }
     let before = meter.sample(0.0, false);
     let mem_before = mem_map();
 
     let events: Arc<Mutex<Vec<(Instant, Event)>>> = Arc::default();
     let sink = events.clone();
     let notify: Notify = Arc::new(move |e| sink.lock().unwrap().push((Instant::now(), e)));
+    *FEED.lock().unwrap() = None;
+    *REC.lock().unwrap() = None;
+    SAVES.lock().unwrap().clear();
     let start = Instant::now();
+    let start_hns = now_100ns();
     let rec = Recorder::start(cfg.clone(), notify);
     let Ok(file) = std::fs::File::create(dir.join("perf.jsonl")) else {
         println!("ERROR no se pudo escribir en {}", dir.display());
@@ -554,12 +672,13 @@ pub fn soak(args: &[String]) -> i32 {
 
     let mut samples = Vec::new();
     let mut log = vec![format!("un clip cada {every} s")];
-    let (mut encoder, mut saving, mut ok, mut failed) = (String::new(), false, 0u32, Vec::new());
+    // `asked`: cuándo se pidió cada clip que todavía no contestó.
+    let (mut encoder, mut asked, mut ok, mut failed) = (String::new(), VecDeque::new(), 0u32, Vec::new());
     let mut next_save = every as f64;
     let total = minutes * 60.0;
     let mut tick = 1.0;
-    // Después del final se espera a que termine el último clip que se estaba guardando.
-    while tick <= total || (saving && tick <= total + 30.0) {
+    // Después del final se espera a que termine el último clip que se estaba guardando (si el hilo sigue vivo).
+    while tick <= total || (!asked.is_empty() && !silent() && tick <= total + 30.0) {
         let wait = tick - start.elapsed().as_secs_f64();
         if wait > 0.0 {
             std::thread::sleep(Duration::from_secs_f64(wait));
@@ -571,34 +690,41 @@ pub fn soak(args: &[String]) -> i32 {
                 Event::Game(g) => log.push(format!("{t:.0} s: juego {}", g.as_deref().unwrap_or("ninguno"))),
                 Event::GameHidden(Some(m)) => log.push(format!("{t:.0} s: no se ve el juego: {m}")),
                 Event::GameHidden(None) => log.push(format!("{t:.0} s: se ve el juego otra vez")),
-                Event::Saved(_) => (saving, ok) = (false, ok + 1),
+                Event::Saved(_) => {
+                    asked.pop_front();
+                    ok += 1;
+                }
                 Event::SaveFailed(m) => {
-                    saving = false;
+                    asked.pop_front();
                     failed.push(format!("{t:.0} s: {m}"));
                 }
                 Event::Error(m) => failed.push(format!("{t:.0} s: error de grabación: {m}")),
             }
         }
-        let s = meter.sample(start.elapsed().as_secs_f64(), saving);
+        let s = meter.sample(start.elapsed().as_secs_f64(), !asked.is_empty());
         let _ = writeln!(out, "{}", serde_json::to_string(&s).unwrap_or_default());
         let _ = out.flush();
         live(&s, samples.last());
         samples.push(s);
         if tick >= next_save && tick <= total {
             rec.save();
-            saving = true;
+            asked.push_back(tick);
             next_save += every as f64;
         }
         tick += 1.0;
     }
     let mem_rec = mem_map();
-    drop(rec);
+    let end_hns = now_100ns();
+    let feed = FEED.lock().unwrap().take().unwrap_or_default();
+    failed.extend(asked.iter().map(|t| format!("{t:.0} s: se pidió un clip y la grabadora nunca contestó")));
+    let closed = close(rec);
     // Lo que queda después de cerrar la grabadora (hilos y handles que no se soltaron).
     std::thread::sleep(Duration::from_secs(2));
     let after = meter.sample(start.elapsed().as_secs_f64(), false);
     let mem = [mem_before, mem_rec, mem_map()];
 
-    let report = analyze(&Input { scenario, minutes, warmup, encoder, ok, failed, log, before, after, mem }, &samples);
+    let input = Input { scenario, minutes, warmup, encoder, ok, failed, log, before, after, mem, feed, span: (start_hns, end_hns), closed };
+    let report = analyze(&input, &samples);
     let md = report.markdown();
     let _ = std::fs::write(dir.join("informe.json"), serde_json::to_string_pretty(&report).unwrap_or_default());
     let _ = std::fs::write(dir.join("informe.md"), &md);
@@ -608,6 +734,16 @@ pub fn soak(args: &[String]) -> i32 {
     } else {
         3
     }
+}
+
+/// Cierra la grabadora. Si su hilo está colgado, esperarlo no terminaría nunca: a los 10 s se sigue sin él y devuelve false.
+fn close(rec: Recorder) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(rec);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).is_ok()
 }
 
 /// `--test-restart [vueltas] <carpeta>`: arranca la grabadora, graba 15 s, guarda un clip y la cierra, varias veces en
@@ -716,6 +852,20 @@ struct Input<'a> {
     after: Sample,
     /// La RAM por partes sin grabar (después del calentamiento), grabando (al final) y al cerrar la grabadora.
     mem: [MemMap; 3],
+    feed: Feed,
+    /// Cuándo empezó y terminó la medición (100 ns, el mismo reloj que `feed`).
+    span: (i64, i64),
+    /// El hilo de grabación terminó cuando se le pidió.
+    closed: bool,
+}
+
+/// Un rato sin cuadros nuevos en el encoder (ver `FREEZE`).
+#[derive(Serialize)]
+struct Freeze {
+    desde_s: f64,
+    segundos: f64,
+    /// La grabación siguió sola antes de que terminara la corrida.
+    volvio: bool,
 }
 
 #[derive(Serialize)]
@@ -785,10 +935,19 @@ struct Report {
     gpu_por_motor_prom: [(&'static str, f64); 4],
     gpu_total_3d_pct: Stat,
     gpu_total_encoder_pct: Stat,
+    /// Según el driver, si es una NVIDIA: el dato para creer (ver `Nvml`).
+    gpu_total_nvidia_pct: Option<Stat>,
     ram_privada_mb: Stat,
     vram_mb: Stat,
     fps_real: Stat,
+    /// Imágenes distintas por segundo que llegaron al video.
+    imagenes_nuevas: Stat,
     cuadros_perdidos: u32,
+    /// Cuadros que tendría que haber recibido el encoder desde el primero y no recibió, por lo que sea.
+    cuadros_sin_grabar: u64,
+    frenos: Vec<Freeze>,
+    /// El hilo de grabación no terminó al pedirle que cierre.
+    hilo_colgado: bool,
     /// Segundos con menos del 90 % de los cuadros al encoder, y qué pasó en esos segundos.
     tirones: Tirones,
     enc_latencia_max_ms: Stat,
@@ -941,6 +1100,35 @@ fn analyze(i: &Input, samples: &[Sample]) -> Report {
         cuadro_max_clave: dips.iter().filter(|(_, r)| r.enc_max_frame_key).count() as u32,
         enc_latencia_max_ms: stat(dips.iter().map(|(_, r)| r.enc_lat_max_ms)),
     };
+    // El último hueco puede seguir abierto al terminar.
+    let secs = |t: i64| (t as f64 / 1_000_000.0).round() / 10.0;
+    let open = (i.feed.count > 0 && i.span.1 - i.feed.last > FREEZE).then_some((i.feed.last, i.span.1));
+    let frenos: Vec<Freeze> = i
+        .feed
+        .gaps
+        .iter()
+        .map(|&g| (g, true))
+        .chain(open.map(|g| (g, false)))
+        .map(|((from, to), volvio)| Freeze { desde_s: secs(from - i.span.0), segundos: secs(to - from), volvio })
+        .collect();
+    if let Some(worst) = frenos.iter().max_by(|a, b| a.segundos.total_cmp(&b.segundos)) {
+        let after = if frenos.iter().all(|f| f.volvio) { "siguió sola" } else { "no volvió" };
+        avisos.push(match frenos.len() {
+            1 => format!("La grabación se frenó {:.1} s a los {:.0} s y {after}.", worst.segundos, worst.desde_s),
+            n => format!(
+                "La grabación se frenó {n} veces, {:.1} s en total (la más larga, {:.1} s a los {:.0} s), y {after}.",
+                frenos.iter().map(|f| f.segundos).sum::<f64>(),
+                worst.segundos,
+                worst.desde_s
+            ),
+        });
+    }
+    if !i.closed {
+        avisos.push("El hilo de grabación quedó colgado: no terminó al pedirle que cierre.".into());
+    }
+    let expected = if i.feed.count > 0 { ((i.span.1 - i.feed.first) as f64 / 1e7 * fps as f64) as u64 } else { 0 };
+    // Al terminar siempre queda algún cuadro en camino: dos de margen.
+    let cuadros_sin_grabar = expected.saturating_sub(i.feed.count + 2);
     let missed: u32 = recs.iter().map(|r| r.missed).sum();
     let busy = stat(recs.iter().map(|r| r.busy_max_ms));
     if fps > 0 && fps_real.prom < fps as f64 * 0.97 {
@@ -970,7 +1158,8 @@ fn analyze(i: &Input, samples: &[Sample]) -> Report {
     let al_cerrar = format!(
         "al cerrar la grabadora quedaron {left:+} hilos y {left_h:+} handles respecto de antes de empezar (ya con lo que Windows carga una sola vez, por la vuelta de calentamiento)"
     );
-    if left > 2 || left_h > 20 {
+    // Sin la vuelta de calentamiento, lo que Windows carga una sola vez también queda: no dice nada.
+    if i.minutes >= 2.0 && (left > 2 || left_h > 20) {
         avisos.push(format!(
             "Al cerrar la grabadora no se soltó todo: {left:+} hilos y {left_h:+} handles. Confirmalo con --test-restart: si crece en cada vuelta, cada sesión deja algo."
         ));
@@ -979,7 +1168,7 @@ fn analyze(i: &Input, samples: &[Sample]) -> Report {
         avisos.push(format!("La corrida es corta: para buscar fugas conviene grabar al menos {:.0} min.", (i.warmup + 300.0) / 60.0));
     }
     let leak = fugas.iter().any(|f| f.veredicto == "posible fuga");
-    let veredicto = if leak || !i.failed.is_empty() || (fps > 0 && fps_real.prom < fps as f64 * 0.97) { "REVISAR" } else { "OK" };
+    let veredicto = if leak || !frenos.is_empty() || !i.closed || !i.failed.is_empty() || (fps > 0 && fps_real.prom < fps as f64 * 0.97) { "REVISAR" } else { "OK" };
 
     let motor = |f: fn(&Sample) -> f64| stat(steady.iter().map(|s| f(s))).prom;
     Report {
@@ -1001,10 +1190,15 @@ fn analyze(i: &Input, samples: &[Sample]) -> Report {
         ],
         gpu_total_3d_pct: stat(steady.iter().map(|s| s.gpu_total_3d)),
         gpu_total_encoder_pct: stat(steady.iter().map(|s| s.gpu_total_encoder)),
+        gpu_total_nvidia_pct: steady.iter().any(|s| s.gpu_total_nvidia.is_some()).then(|| stat(steady.iter().filter_map(|s| s.gpu_total_nvidia))),
         ram_privada_mb: stat(steady.iter().map(|s| s.privada_mb)),
         vram_mb: stat(steady.iter().map(|s| s.vram_mb)),
         fps_real,
+        imagenes_nuevas: stat(recs.iter().map(|r| r.fresh as f64)),
         cuadros_perdidos: missed,
+        cuadros_sin_grabar,
+        frenos,
+        hilo_colgado: !i.closed,
         tirones,
         enc_latencia_max_ms: stat(recs.iter().map(|r| r.enc_lat_max_ms)),
         trabajo_por_cuadro_ms: busy,
@@ -1047,11 +1241,16 @@ impl Report {
             st(&self.gpu_total_3d_pct),
             st(&self.gpu_total_encoder_pct)
         );
+        if let Some(g) = &self.gpu_total_nvidia_pct {
+            m += &format!("- Placa total según el driver de NVIDIA: {} % (los contadores de Windows pueden contar de menos)\n", st(g));
+        }
         m += &format!("- RAM privada: {} MB\n", st(&self.ram_privada_mb));
         m += &format!("- Memoria de video: {} MB\n", st(&self.vram_mb));
         m += &format!("- Esta medición usó {:.2} % del procesador (ya descontado arriba)\n", self.cpu_muestreo_pct);
         m += "\n## Video\n\n";
         m += &format!("- Cuadros por segundo al encoder: {} (pedidos: {})\n", st(&self.fps_real), self.fps_objetivo);
+        m += &format!("- Imágenes nuevas por segundo: {}\n", st(&self.imagenes_nuevas));
+        m += &format!("- Cuadros sin grabar en toda la corrida: {}\n", self.cuadros_sin_grabar);
         m += &format!("- Cuadros salteados por despertarse tarde: {}\n", self.cuadros_perdidos);
         let tr = &self.tirones;
         m += &format!(
