@@ -19,14 +19,15 @@ use windows::Win32::System::Threading::{
     NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
-use super::audio::{self, Audio, AudioBuf, Source};
+use super::apps::Apps;
+use super::audio::{self, Align, Audio, AudioBuf, Source};
 use super::camera::{Camera, Layer};
 use super::capture::{Aim, Capture, DeviceLost};
 use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
 use super::encoder::{Bytes, Device, Encoder, Packet};
 use super::recording::Recording;
-use super::track::{self, Input, Track};
+use super::track::{self, Input, Stem, Track};
 use super::watch::{self, Beat};
 use super::{game, mux, screen};
 use crate::config::{max_seconds, CameraWhen, CaptureMode, Config, Video};
@@ -324,7 +325,7 @@ fn thread_main(plan: Plan, rx: Receiver<Cmd>, notify: Notify, beat: &Beat) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Ok(Cmd::Update(c)) => cfg = *c,
                     Ok(Cmd::Record(true)) => recording.start(),
-                    Ok(Cmd::Record(false)) => recording.stop(|_, _| None),
+                    Ok(Cmd::Record(false)) => recording.stop(|_, _, _| None),
                     Ok(Cmd::Save(_)) => {
                         let m = "Clippy isn't recording right now";
                         log(&format!("guardar: se descarta, {m}"));
@@ -443,68 +444,176 @@ impl Channel {
             }
         }
     }
+
+    fn input(&self, volume: u32) -> Input<'_> {
+        Input { buf: &self.buf, gain: volume as f32 / 100.0, minus: None, masked: false }
+    }
+}
+
+/// Un programa que va en su propia pista: también está en el escritorio, y de ahí se lo resta para que quede el resto.
+#[derive(Default)]
+struct Apart {
+    ch: Channel,
+    align: Align,
+}
+
+impl Apart {
+    fn poll(&mut self, t0: i64, desktop: &AudioBuf) {
+        self.ch.poll(t0);
+        if self.ch.audio.is_some() {
+            self.align.update(desktop, &self.ch.buf);
+        }
+    }
+
+    /// Lo que suma a su pista: un sonido del escritorio, así que usa su volumen.
+    fn input(&self, cfg: &Config) -> Option<Input<'_>> {
+        cfg.desktop_audio.then(|| self.ch.input(cfg.desktop_volume))
+    }
+}
+
+/// Lo que se captura.
+#[derive(Default)]
+struct Channels {
+    game: Channel,
+    desktop: Channel,
+    mic: Channel,
+    /// El escritorio otra vez, siempre con una captura por programa: de ahí se restan Discord y la música. No sirve para la
+    /// mezcla, porque se corta un momento cada vez que un programa empieza o deja de sonar (ver `Align`).
+    rest: Channel,
+    discord: Apart,
+    music: Apart,
+}
+
+impl Channels {
+    /// Lo que lleva la pista `stem`, con sus volúmenes. Todas juntas suenan como la mezcla.
+    fn inputs<'a>(&'a self, cfg: &Config, stem: Stem) -> Vec<Input<'a>> {
+        let game = cfg.game_audio.then(|| self.game.input(cfg.game_volume));
+        let mic = cfg.mic_audio.then(|| self.mic.input(cfg.mic_volume));
+        let desktop = |c: &'a Channel| cfg.desktop_audio.then(|| Input { masked: true, ..c.input(cfg.desktop_volume) });
+        let list = match stem {
+            Stem::Mix => vec![game, mic, desktop(&self.desktop)],
+            Stem::Game => vec![game],
+            Stem::Mic => vec![mic],
+            Stem::Discord => vec![self.discord.input(cfg)],
+            Stem::Music => vec![self.music.input(cfg)],
+            Stem::Other => {
+                let minus = |a: &'a Apart| a.input(cfg).map(|i| Input { minus: Some(&a.align), masked: true, ..i });
+                vec![desktop(&self.rest), minus(&self.discord), minus(&self.music)]
+            }
+        };
+        list.into_iter().flatten().collect()
+    }
+
+    fn all(&mut self) -> [&mut Channel; 6] {
+        [&mut self.game, &mut self.desktop, &mut self.mic, &mut self.rest, &mut self.discord.ch, &mut self.music.ch]
+    }
+}
+
+/// Las pistas que se guardan: la mezcla y, si se eligió, cada sonido por separado.
+fn stems(cfg: &Config) -> Vec<Stem> {
+    let apart = |on: bool, s: Stem| (cfg.separate_audio && on).then_some(s);
+    [
+        cfg.audio_on().then_some(Stem::Mix),
+        apart(cfg.game_audio, Stem::Game),
+        apart(cfg.desktop_audio, Stem::Discord),
+        apart(cfg.desktop_audio, Stem::Music),
+        apart(cfg.mic_audio, Stem::Mic),
+        apart(cfg.desktop_audio, Stem::Other),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 struct AudioState {
-    game_ch: Channel,
-    desktop: Channel,
-    mic: Channel,
+    ch: Channels,
     game: game::Detector,
+    apps: Apps,
     output: audio::DefaultOutput,
     next_check: i64,
     /// Ventanas (100 ns) donde sonó un aviso de Clippy ("clip guardado"): se silencian en el canal escritorio.
     masks: Vec<(i64, i64)>,
-    /// La pista de los clips, mezclada y comprimida mientras se graba (None con el audio apagado).
-    track: Option<Track>,
+    /// Las pistas de los clips y las grabaciones, comprimidas mientras se graba (ver `stems`).
+    tracks: Vec<(Stem, Track)>,
     /// Si no se pudo abrir el encoder de audio, desde cuándo se reintenta.
     track_retry: i64,
 }
 
-/// Los canales prendidos, con su volumen, para la mezcla.
-fn inputs<'a>(cfg: &Config, game: &'a Channel, mic: &'a Channel, desktop: &'a Channel) -> [Option<Input<'a>>; 3] {
-    let input = |on: bool, c: &'a Channel, volume: u32, masked: bool| on.then(|| Input { buf: &c.buf, gain: volume as f32 / 100.0, masked });
-    [
-        input(cfg.game_audio, game, cfg.game_volume, false),
-        input(cfg.mic_audio, mic, cfg.mic_volume, false),
-        input(cfg.desktop_audio, desktop, cfg.desktop_volume, true),
-    ]
-}
-
 impl AudioState {
+    fn new(game: game::Detector) -> Self {
+        Self {
+            ch: Channels::default(),
+            game,
+            apps: Apps::default(),
+            output: audio::DefaultOutput::new(),
+            next_check: 0,
+            masks: Vec::new(),
+            tracks: Vec::new(),
+            track_retry: 0,
+        }
+    }
+
     fn sync(&mut self, cfg: &Config, now: i64) {
         if now >= self.next_check {
             self.next_check = now + 30_000_000;
             // Si cambió el dispositivo de salida por defecto, reabrir la captura del sistema.
-            if let Some(a) = &self.desktop.audio {
+            if let Some(a) = &self.ch.desktop.audio {
                 if a.source == Source::System && a.device_id != self.output.id() {
-                    self.desktop.audio = None;
+                    self.ch.desktop.audio = None;
                 }
             }
         }
         let pid = self.game.pid();
-        let game = pid.filter(|_| cfg.game_audio).map(Source::Only);
-        self.game_ch.sync(game, None, now, "juego");
-        self.mic.sync(cfg.mic_audio.then(|| Source::Mic(cfg.mic_device.clone())), None, now, "micrófono");
+        #[cfg(feature = "devtools")]
+        let pid = super::sounds::game().or(pid);
+        let ch = &mut self.ch;
+        ch.game.sync(pid.filter(|_| cfg.game_audio).map(Source::Only), None, now, "juego");
+        let mic = Source::Mic(cfg.mic_device.clone());
+        #[cfg(feature = "devtools")]
+        let mic = super::sounds::mic().unwrap_or(mic);
+        ch.mic.sync(cfg.mic_audio.then_some(mic), None, now, "micrófono");
         // Escritorio = todo menos el juego; si no se puede excluir al juego, todo el sistema.
+        let on = cfg.desktop_audio;
         let (desk, fallback) = match pid {
             Some(p) => (Source::AllBut(p), Some(Source::System)),
             None => (Source::System, None),
         };
-        let on = cfg.desktop_audio;
-        self.desktop.sync(on.then_some(desk), fallback.filter(|_| on), now, "escritorio");
+        // Lo que queda sin Discord ni la música: sin juego, todo menos Clippy.
+        let apart = on && cfg.separate_audio;
+        let rest = Source::AllBut(pid.unwrap_or_else(std::process::id));
+        #[cfg(feature = "devtools")]
+        let (desk, fallback, rest) = super::sounds::desktop().map_or((desk, fallback, rest), |s| (s.clone(), None, s));
+        ch.desktop.sync(on.then_some(desk), fallback.filter(|_| on), now, "escritorio");
+        ch.rest.sync(apart.then_some(rest), apart.then_some(Source::System), now, "resto");
+        let apart = apart && ch.rest.audio.as_ref().is_some_and(|a| a.source.by_process());
+        if apart {
+            self.apps.poll(pid, now);
+        }
+        for (a, pid, name) in [(&mut ch.discord, self.apps.discord(), "Discord"), (&mut ch.music, self.apps.music(), "música")] {
+            match pid.filter(|_| apart) {
+                Some(p) => a.ch.sync(Some(Source::Only(p)), None, now, name),
+                // Se cerró: lo que ya sonó sigue en el buffer hasta que se mezcle.
+                None => a.ch.audio = None,
+            }
+        }
     }
 
     /// Pasa a cada canal lo que llegó de su captura.
     fn poll(&mut self, t0: i64) {
-        self.game_ch.poll(t0);
-        self.desktop.poll(t0);
-        self.mic.poll(t0);
+        let ch = &mut self.ch;
+        ch.game.poll(t0);
+        ch.desktop.poll(t0);
+        ch.mic.poll(t0);
+        ch.rest.poll(t0);
+        ch.discord.poll(t0, &ch.rest.buf);
+        ch.music.poll(t0, &ch.rest.buf);
     }
 
-    /// El tramo `from..to` (100 ns) de la pista. Lo que le falta (va un poco detrás del presente) se mezcla ahora con el audio que
+    /// El tramo `from..to` (100 ns) de una pista. Lo que le falta (va un poco detrás del presente) se mezcla ahora con el audio que
     /// ya llegó, sin moverla, y se comprime después, en el hilo que guarda.
-    fn clip(&self, cfg: &Config, from: i64, to: i64) -> Option<track::Clip> {
-        self.track.as_ref().and_then(|t| t.clip(from, to, &inputs(cfg, &self.game_ch, &self.mic, &self.desktop), &self.masks))
+    fn clip(&self, cfg: &Config, stem: Stem, from: i64, to: i64) -> Option<track::Clip> {
+        let (_, t) = self.tracks.iter().find(|(s, _)| *s == stem)?;
+        t.clip(from, to, &self.ch.inputs(cfg, stem), &self.masks)
     }
 
     /// Hace sonar un aviso de Clippy en `now`, que en el canal escritorio va en silencio.
@@ -513,32 +622,44 @@ impl AudioState {
         self.masks.push((now, now + len + SOUND_LATENCY));
     }
 
-    /// Mezcla y comprime la pista de los clips hasta el frame `to` y suelta de los canales lo que ya se mezcló.
+    /// Mezcla y comprime las pistas hasta el frame `to` y suelta de los canales lo que ya se mezcló.
     fn advance(&mut self, cfg: &Config, to: i64, now: i64) {
         // Si el hilo estuvo frenado más que el buffer entero (la PC se suspendió), no se comprime ese silencio: se
         // empieza una pista nueva.
         let stalled = frames_at(cfg.seconds as i64 * 10_000_000 + 20_000_000);
-        if !cfg.audio_on() || self.track.as_ref().is_some_and(|t| to - t.pos() > stalled) {
-            self.track = None;
-        } else if self.track.is_none() && now >= self.track_retry {
-            match Track::new(to.max(0)) {
-                Ok(t) => self.track = Some(t),
-                Err(e) => {
-                    log(&format!("no se pudo abrir el encoder de audio: {e:?}"));
-                    self.track_retry = now + AUDIO_RETRY;
+        let wanted = stems(cfg);
+        self.tracks.retain(|(s, t)| wanted.contains(s) && to - t.pos() <= stalled);
+        if now >= self.track_retry {
+            for (i, &stem) in wanted.iter().enumerate() {
+                if self.tracks.get(i).is_some_and(|t| t.0 == stem) {
+                    continue;
+                }
+                match Track::new(to.max(0)) {
+                    Ok(t) => self.tracks.insert(i, (stem, t)),
+                    Err(e) => {
+                        log(&format!("no se pudo abrir el encoder de audio: {e:?}"));
+                        self.track_retry = now + AUDIO_RETRY;
+                        break;
+                    }
                 }
             }
         }
-        if let Some(t) = &mut self.track {
-            if let Err(e) = t.advance(to, &inputs(cfg, &self.game_ch, &self.mic, &self.desktop), &self.masks) {
-                log(&format!("no se pudo comprimir el audio: {e:?}"));
-                self.track = None;
-                self.track_retry = now + AUDIO_RETRY;
+        let (ch, masks, retry) = (&self.ch, &self.masks, &mut self.track_retry);
+        self.tracks.retain_mut(|(stem, t)| {
+            let r = t.advance(to, &ch.inputs(cfg, *stem), masks);
+            if let Err(e) = &r {
+                log(&format!("no se pudo comprimir el audio ({}): {e:?}", stem.name()));
+                *retry = now + AUDIO_RETRY;
             }
+            r.is_ok()
+        });
+        let done = self.tracks.iter().map(|(_, t)| t.pos()).min().unwrap_or(to);
+        for c in self.ch.all() {
+            // Lo que se resta puede estar corrido un paquete (ver `Align`).
+            c.buf.trim_before(done - track::LAG);
         }
-        let done = self.track.as_ref().map_or(to, |t| t.pos());
-        for c in [&mut self.game_ch, &mut self.desktop, &mut self.mic] {
-            c.buf.trim_before(done);
+        for a in [&mut self.ch.discord, &mut self.ch.music] {
+            a.align.trim_before(done - track::LAG);
         }
         self.masks.retain(|m| m.1 > time_of(done));
     }
@@ -624,17 +745,7 @@ fn session(
     let mut conv: Option<Converter> = None;
     let timer = Timer::new();
     let t0 = now_100ns();
-    let mut au = AudioState {
-        game_ch: Channel::default(),
-        desktop: Channel::default(),
-        mic: Channel::default(),
-        game,
-        output: audio::DefaultOutput::new(),
-        next_check: 0,
-        masks: Vec::new(),
-        track: None,
-        track_retry: 0,
-    };
+    let mut au = AudioState::new(game);
     notify(Event::Game(au.game.name()));
     let mut game_monitor = target.monitor;
     let mut next_aim = 0i64;
@@ -661,7 +772,7 @@ fn session(
             match rx.try_recv() {
                 Ok(Cmd::Stop) | Err(TryRecvError::Disconnected) => {
                     au.poll(t0);
-                    recording.stop(|from, to| au.clip(cfg, from, to));
+                    recording.stop(|stem, from, to| au.clip(cfg, stem, from, to));
                     return Ok(End::Stop);
                 }
                 Ok(Cmd::Record(true)) => {
@@ -675,7 +786,7 @@ fn session(
                 Ok(Cmd::Record(false)) => {
                     au.poll(t0);
                     let was_open = recording.is_open();
-                    recording.stop(|from, to| au.clip(cfg, from, to));
+                    recording.stop(|stem, from, to| au.clip(cfg, stem, from, to));
                     if was_open && cfg.sound_on_save {
                         au.play(sound::play_record_stopped, sound::RECORD_LEN, now_100ns() - t0);
                     }
@@ -931,15 +1042,15 @@ fn session(
             // Empieza en el último fotograma clave, que ya está en el buffer: no se pierde el momento de la tecla.
             let last_key = || packets.iter().rposition(|p| p.key).unwrap_or(packets.len());
             let from = if recording.is_open() { packets.len() - added } else { last_key() };
-            if recording.video(packets.range(from..).cloned(), &enc, cfg.audio_on(), place) && cfg.sound_on_save {
+            if recording.video(packets.range(from..).cloned(), &enc, &stems(cfg), place) && cfg.sound_on_save {
                 au.play(sound::play_record_started, sound::RECORD_LEN, now);
             }
         }
 
         trim_video(&mut packets, now - keep);
         au.advance(cfg, frames_at(now) - track::LAG, now);
-        recording.audio(au.track.as_ref());
-        if let Some(t) = &mut au.track {
+        recording.audio(&au.tracks);
+        for (_, t) in &mut au.tracks {
             t.trim_before(now - keep - 20_000_000);
         }
 
@@ -947,7 +1058,7 @@ fn session(
         perf.end(now, now_100ns() - woke, fps, || {
             let mb = |b: usize| b as f64 / 1_048_576.0;
             let video = packets.iter().map(|p| p.data.len()).sum();
-            let audio = au.game_ch.buf.bytes() + au.desktop.buf.bytes() + au.mic.buf.bytes() + au.track.as_ref().map_or(0, |t| t.bytes());
+            let audio = au.ch.all().iter().map(|c| c.buf.bytes()).sum::<usize>() + au.tracks.iter().map(|(_, t)| t.bytes()).sum::<usize>();
             (mb(video), packets.len(), mb(audio))
         });
         loop {
@@ -1043,7 +1154,7 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
     if cfg.capture_mode == CaptureMode::GamesOnly && au.game.pid().is_none() {
         return fail("No game detected. In \"Games only\" mode, only a game in full screen is recorded");
     }
-    let Some(video_type) = enc.type_blob() else { return fail(no_video()) };
+    let Some(video) = enc.video() else { return fail(no_video()) };
     let min = now - keep;
     let start = packets
         .iter()
@@ -1054,7 +1165,7 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
     let pk: Vec<Packet> = packets.iter().skip(start).cloned().collect();
     let base = pk[0].pts;
     let end = pk.last().map_or(base, |p| p.pts) + frame_dur;
-    let audio = au.clip(cfg, base, end);
+    let audio: Vec<_> = stems(cfg).into_iter().filter_map(|s| Some((s, au.clip(cfg, s, base, end)?))).collect();
     log(&format!("clip: {} cuadros, {} fotogramas clave", pk.len(), pk.iter().filter(|p| p.key).count()));
     if au.game.pid().is_none() && cfg.game_audio {
         log("clip sin canal de juego: no se detectó ningún juego");
@@ -1072,12 +1183,12 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
     std::thread::spawn(move || {
         let ms = |d: std::time::Duration| d.as_millis();
         let t = std::time::Instant::now();
-        let audio = audio.and_then(|a| {
+        let audio: Vec<_> = {
             let _mf = Mf::init();
-            a.complete()
-        });
+            audio.into_iter().filter_map(|(s, a)| Some((s, a.complete()?))).collect()
+        };
         let mixed = t.elapsed();
-        if let Some(a) = &audio {
+        if let Some((_, a)) = audio.first() {
             let (first, last) = (&a.packets[0], &a.packets[a.packets.len() - 1]);
             let ms = |t: i64| t as f64 / 10_000.0;
             log(&format!(
@@ -1088,7 +1199,7 @@ fn save_clip(cfg: &Config, packets: &VecDeque<Packet>, enc: &Encoder, au: &Audio
             ));
         }
         let t = std::time::Instant::now();
-        let job = mux::Job { path, video_type, packets: pk, base, frame_dur, audio };
+        let job = mux::Job { path, video, packets: pk, base, frame_dur, audio };
         match mux::write(job) {
             Ok(p) => {
                 let (held, mixed, written) = (ms(held), ms(mixed), ms(t.elapsed()));

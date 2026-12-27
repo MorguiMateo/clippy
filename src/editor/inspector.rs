@@ -1,11 +1,12 @@
 //! Panel de la derecha: lo que se ajusta de la pieza elegida (imagen, velocidad y sonido). Las acciones
 //! (dividir, duplicar, congelar, borrar...) están en la barra de la línea de tiempo y en el clic derecho.
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 
 use crate::ui_kit::theme::*;
 use super::library;
 use super::media::{self, Frame, Sizing, SPEED_MAX, SPEED_MIN};
+use super::panels::ONE_TRACK;
 use super::shortcuts::{self, Act};
 use super::{EditorApp, HelpTab};
 
@@ -173,6 +174,46 @@ impl EditorApp {
             let c = &mut self.tracks[ta].clips[ia];
             c.muted = !on;
             c.gain = vol as f32 / 100.0;
+        }
+        ui.add_space(18.0);
+        self.parts_section(ui, (ta, ia));
+    }
+
+    /// Las pistas de sonido que guardó Clippy en el archivo de la pieza `at`: separarlas, sacar una o volver a ponerla.
+    fn parts_section(&mut self, ui: &mut egui::Ui, at: (usize, usize)) {
+        caption(ui, "Audio tracks");
+        let p = &self.tracks[at.0].clips[at.1];
+        let names = self.loader.probe(&p.path).map(|p| p.parts).unwrap_or_default();
+        if names.is_empty() {
+            ui.label(RichText::new(ONE_TRACK).size(13.0).color(MUTED));
+            return;
+        }
+        let kept = p.parts.clone();
+        for (k, name) in names.iter().enumerate().filter(|_| kept.is_some()) {
+            let part = k + 1;
+            let here = kept.as_ref().is_some_and(|v| v.contains(&part));
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                ui.label(RichText::new(name).color(if here { TEXT } else { MUTED }));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if here {
+                        if icon_only_button(ui, Glyph::Trash, Kind::Ghost, &format!("Remove the {name} track from this clip")).clicked() {
+                            self.remove_part(at, part);
+                        }
+                    } else if button(ui, "Bring back", Kind::Ghost).clicked() {
+                        self.restore_part(at, part);
+                    }
+                });
+            });
+        }
+        if kept.is_none() {
+            let hint = format!("Saved apart in this clip: {}. Separate them to remove the ones you don't want.", names.join(", "));
+            ui.label(RichText::new(hint).size(13.0).color(MUTED));
+            ui.add_space(8.0);
+        }
+        let key = shortcuts::short(&self.prefs.keys, Act::Separate);
+        if icon_button(ui, Glyph::Lanes, self.separate_label(), Kind::Secondary, egui::Vec2::ZERO).on_hover_text(key).clicked() {
+            self.toggle_separate();
         }
     }
 

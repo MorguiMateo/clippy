@@ -11,7 +11,7 @@ use crate::log::app_dir;
 /// Un valor de forma de onda cada 5 ms (240 muestras a 48 kHz): con zoom se ve el detalle real.
 pub const WAVE_BUCKET: i64 = 50_000;
 /// Cambia cuando cambia el formato de la caché: las viejas se ignoran y se vuelven a calcular.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 /// Una caché que no se usa hace este tiempo se borra (el clip seguramente ya no existe o se movió).
 const UNUSED_FOR: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 
@@ -21,9 +21,9 @@ struct Cached {
     v: u32,
     size: u64,
     modified: u64,
-    /// Pico y RMS de cada `WAVE_BUCKET`, 0..255, en hexadecimal (la mitad de largo que una lista JSON).
-    peak: String,
-    rms: String,
+    /// La forma de onda de cada pista de audio, primero la mezcla: pico y RMS de cada `WAVE_BUCKET`, 0..255, en hexadecimal (la
+    /// mitad de largo que una lista JSON).
+    waves: Vec<(String, String)>,
     keyframes: Vec<i64>,
 }
 
@@ -168,33 +168,33 @@ fn file_stamp(p: &Path) -> Option<(u64, u64)> {
     Some((m.len(), t))
 }
 
-/// (forma de onda, fotogramas clave en 100 ns) si la caché corresponde a este archivo tal como está.
-pub fn load(p: &Path) -> Option<(Wave, Vec<i64>)> {
+/// (forma de onda de cada pista de audio, fotogramas clave en 100 ns) si la caché corresponde a este archivo tal como está.
+pub fn load(p: &Path) -> Option<(Vec<Wave>, Vec<i64>)> {
     let (size, modified) = file_stamp(p)?;
     let f = cache_file(p);
     let c: Cached = serde_json::from_str(&std::fs::read_to_string(&f).ok()?).ok()?;
     if c.v != CACHE_VERSION || c.size != size || c.modified != modified {
         return None;
     }
-    let (peak, rms) = (from_hex(&c.peak)?, from_hex(&c.rms)?);
-    if peak.len() != rms.len() {
-        return None;
-    }
+    let wave = |(peak, rms): &(String, String)| {
+        let (peak, rms) = (from_hex(peak)?, from_hex(rms)?);
+        (peak.len() == rms.len()).then_some(Wave { peak, rms })
+    };
+    let waves = c.waves.iter().map(wave).collect::<Option<Vec<_>>>()?;
     // Marcarla como usada, para que `prune` no la borre.
     if let Ok(file) = std::fs::File::options().write(true).open(&f) {
         let _ = file.set_modified(SystemTime::now());
     }
-    Some((Wave { peak, rms }, c.keyframes))
+    Some((waves, c.keyframes))
 }
 
-pub fn save(p: &Path, wave: &Wave, keyframes: &[i64]) {
+pub fn save(p: &Path, waves: &[Wave], keyframes: &[i64]) {
     let Some((size, modified)) = file_stamp(p) else { return };
     let c = Cached {
         v: CACHE_VERSION,
         size,
         modified,
-        peak: to_hex(&wave.peak),
-        rms: to_hex(&wave.rms),
+        waves: waves.iter().map(|w| (to_hex(&w.peak), to_hex(&w.rms))).collect(),
         keyframes: keyframes.to_vec(),
     };
     let f = cache_file(p);

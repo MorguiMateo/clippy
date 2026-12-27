@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC
 
 use crate::config::{fit_short, Codec, Video};
 use crate::log::log;
-use crate::mp4::{is_header, nal_type, nals};
+use crate::mp4::{self, is_header, nal_type, nals};
 
 #[derive(Clone)]
 pub struct Packet {
@@ -374,9 +374,14 @@ impl Encoder {
         Ok(())
     }
 
-    /// SPS y PPS (y VPS) para el MP4: los del video o, si no los trae, los que publica el encoder.
-    pub fn headers(&self) -> Option<Vec<u8>> {
+    /// SPS y PPS (y VPS): los del video o, si no los trae, los que publica el encoder.
+    fn headers(&self) -> Option<Vec<u8>> {
         self.seq_header.clone().or_else(|| self.published_header())
+    }
+
+    /// Cómo está comprimido el video, para el MP4. None si el encoder todavía no lo dijo.
+    pub fn video(&self) -> Option<mp4::Video> {
+        Some(mp4::Video { codec: self.codec, width: self.width, height: self.height, headers: self.headers()? })
     }
 
     /// SPS y PPS que el encoder publica en su tipo de salida. El de AMD no coincide con lo que
@@ -386,23 +391,6 @@ impl Encoder {
             let t = self.mft.GetOutputCurrentType(0).ok()?;
             let mut v = vec![0u8; t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()? as usize];
             t.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut v, None).ok()?;
-            Some(v)
-        }
-    }
-
-    /// Tipo de salida serializado (para reconstruirlo en el hilo que escribe el MP4), con el encabezado
-    /// que viene en el video si lo hay, y si no el que publica el encoder ahora.
-    pub fn type_blob(&self) -> Option<Vec<u8>> {
-        unsafe {
-            let src = self.mft.GetOutputCurrentType(0).ok()?;
-            let t = MFCreateMediaType().ok()?;
-            src.CopyAllItems(&t).ok()?;
-            if let Some(sh) = &self.seq_header {
-                t.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, sh).ok()?;
-            }
-            let size = MFGetAttributesAsBlobSize(&t).ok()?;
-            let mut v = vec![0u8; size as usize];
-            MFGetAttributesAsBlob(&t, &mut v).ok()?;
             Some(v)
         }
     }

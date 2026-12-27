@@ -19,7 +19,7 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
 use super::encoder::{Encoder, Packet};
 use super::recorder::{Event, Notify};
-use super::track::{self, Track};
+use super::track::{self, Stem, Track};
 use crate::editor::library::next_stem;
 use crate::log::log;
 use crate::mf::Mf;
@@ -42,9 +42,10 @@ const GAP: i64 = 100_000_000;
 
 enum Msg {
     Video(Packet),
-    Audio(Packet),
-    /// Se terminó: el sonido que falta y, si se paró sola, por qué.
-    End { tail: Option<track::Clip>, why: Option<String> },
+    /// De qué pista (lugar en `Open::sound`).
+    Audio(usize, Packet),
+    /// Se terminó: el sonido que falta de cada pista y, si se paró sola, por qué.
+    End { tail: Vec<Option<track::Clip>>, why: Option<String> },
 }
 
 /// Lo que comparten la grabadora y el hilo que escribe.
@@ -60,9 +61,10 @@ struct Shared {
 struct Open {
     tx: Sender<Msg>,
     shared: Arc<Shared>,
-    /// El último cuadro que se le pasó y desde cuándo falta pasarle el sonido (100 ns de la sesión).
+    /// El último cuadro que se le pasó (100 ns de la sesión).
     last: i64,
-    audio_from: i64,
+    /// Las pistas de sonido del archivo y desde cuándo falta pasarle cada una.
+    sound: Vec<(Stem, i64)>,
     frame_dur: i64,
 }
 
@@ -99,16 +101,16 @@ impl Recording {
         }
     }
 
-    /// Termina la grabación. `tail`: el sonido del tramo que se le pide y que todavía no se le pasó.
-    pub fn stop(&mut self, tail: impl FnOnce(i64, i64) -> Option<track::Clip>) {
+    /// Termina la grabación. `tail`: el tramo que se le pide de una pista, que todavía no se le pasó.
+    pub fn stop(&mut self, tail: impl Fn(Stem, i64, i64) -> Option<track::Clip>) {
         self.wanted = false;
-        let tail = self.file.as_ref().and_then(|f| tail(f.audio_from, f.last + f.frame_dur));
+        let tail = self.file.iter().flat_map(|f| f.sound.iter().map(|&(s, from)| tail(s, from, f.last + f.frame_dur))).collect();
         self.close(tail, None);
     }
 
     /// La captura vuelve a empezar: lo que sigue va en otro archivo, con otro reloj.
     pub fn cut(&mut self) {
-        self.close(None, None);
+        self.close(Vec::new(), None);
         self.from = i64::MIN;
     }
 
@@ -117,18 +119,18 @@ impl Recording {
         if let Some(f) = &self.file {
             self.from = f.last + 1;
         }
-        self.close(None, None);
+        self.close(Vec::new(), None);
     }
 
-    fn close(&mut self, tail: Option<track::Clip>, why: Option<String>) {
+    fn close(&mut self, tail: Vec<Option<track::Clip>>, why: Option<String>) {
         if let Some(f) = self.file.take() {
             let _ = f.tx.send(Msg::End { tail, why });
         }
     }
 
-    /// Le pasa cuadros en orden, abriendo el archivo en el primero que sea clave. `place`: en qué carpeta va y cómo se llama.
+    /// Le pasa cuadros en orden, abriendo el archivo en el primero que sea clave. `sound`: qué pistas de audio lleva. `place`: en qué carpeta va y cómo se llama.
     /// Devuelve si recién ahora empezó a grabar.
-    pub fn video(&mut self, packets: impl Iterator<Item = Packet>, enc: &Encoder, audio: bool, place: impl Fn() -> (PathBuf, String)) -> bool {
+    pub fn video(&mut self, packets: impl Iterator<Item = Packet>, enc: &Encoder, sound: &[Stem], place: impl Fn() -> (PathBuf, String)) -> bool {
         let mut began = false;
         for p in packets.filter(|p| p.pts >= self.from).collect::<Vec<_>>() {
             if self.file.as_ref().is_some_and(|f| p.pts - f.last > GAP) {
@@ -139,9 +141,8 @@ impl Recording {
                 if !self.wanted || !p.key {
                     continue;
                 }
-                let Some(headers) = enc.headers() else { continue };
-                let video = mp4::Video { codec: enc.codec, width: enc.width, height: enc.height, headers };
-                self.open(video, p.pts, 10_000_000 / enc.fps as i64, audio, place());
+                let Some(video) = enc.video() else { continue };
+                self.open(video, p.pts, 10_000_000 / enc.fps as i64, sound, place());
                 began |= !std::mem::replace(&mut self.announced, true);
             }
             self.send(p);
@@ -164,23 +165,26 @@ impl Recording {
             self.split();
         } else if queued > MAX_QUEUE {
             self.wanted = false;
-            self.close(None, Some("The disk can't keep up with the recording. Try a lower quality or a faster disk.".into()));
+            self.close(Vec::new(), Some("The disk can't keep up with the recording. Try a lower quality or a faster disk.".into()));
         }
     }
 
-    /// Le pasa el sonido que la pista ya comprimió.
-    pub fn audio(&mut self, track: Option<&Track>) {
-        let (Some(f), Some(t)) = (&mut self.file, track) else { return };
-        for p in t.since(f.audio_from) {
-            f.audio_from = p.pts + 1;
-            let _ = f.tx.send(Msg::Audio(p.clone()));
+    /// Le pasa el sonido que las pistas ya comprimieron.
+    pub fn audio(&mut self, tracks: &[(Stem, Track)]) {
+        let Some(f) = &mut self.file else { return };
+        for (i, (stem, from)) in f.sound.iter_mut().enumerate() {
+            let Some((_, t)) = tracks.iter().find(|(s, _)| s == stem) else { continue };
+            for p in t.since(*from) {
+                *from = p.pts + 1;
+                let _ = f.tx.send(Msg::Audio(i, p.clone()));
+            }
         }
     }
 
-    fn open(&mut self, video: mp4::Video, base: i64, frame_dur: i64, audio: bool, (dir, label): (PathBuf, String)) {
+    fn open(&mut self, video: mp4::Video, base: i64, frame_dur: i64, sound: &[Stem], (dir, label): (PathBuf, String)) {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
-        let job = Job { video, base, frame_dur, audio, dir, label };
+        let job = Job { video, base, frame_dur, sound: sound.to_vec(), dir, label };
         let (s, notify) = (shared.clone(), self.notify.clone());
         self.writers.retain(|w| !w.is_finished());
         self.writers.push(std::thread::spawn(move || {
@@ -196,13 +200,13 @@ impl Recording {
                 }
             })
         }));
-        self.file = Some(Open { tx, shared, last: base, audio_from: base, frame_dur });
+        self.file = Some(Open { tx, shared, last: base, sound: sound.iter().map(|&s| (s, base)).collect(), frame_dur });
     }
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        self.close(None, None);
+        self.close(Vec::new(), None);
         for w in self.writers.drain(..) {
             let _ = w.join();
         }
@@ -214,7 +218,7 @@ struct Job {
     video: mp4::Video,
     base: i64,
     frame_dur: i64,
-    audio: bool,
+    sound: Vec<Stem>,
     dir: PathBuf,
     /// Cómo se llama, sin el número: "VALORANT recording".
     label: String,
@@ -230,7 +234,8 @@ impl Job {
         }
         let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let tmp = self.dir.join(format!("{}{UNFINISHED}{started}.mp4", self.label));
-        let mut w = mp4::Writer::create(&tmp, &self.video, self.audio)?;
+        let names: Vec<&str> = self.sound.iter().map(|s| s.name()).collect();
+        let mut w = mp4::Writer::create(&tmp, &self.video, &names)?;
         log(&format!("grabación: empieza {} ({}x{} {})", tmp.display(), self.video.width, self.video.height, self.video.codec.label()));
         let mut next_sync = Instant::now() + SYNC;
         let mut end = 0;
@@ -254,11 +259,13 @@ impl Job {
                         Err(e) => break Some(format!("Couldn't keep writing the video: {e}")),
                     }
                 }
-                Ok(Msg::Audio(p)) => w.audio(&p.data, p.pts - self.base),
+                Ok(Msg::Audio(i, p)) => w.audio(i, &p.data, p.pts - self.base),
                 Ok(Msg::End { tail, why }) => {
                     let _mf = Mf::init();
-                    for p in tail.and_then(track::Clip::complete).iter().flat_map(|c| &c.packets) {
-                        w.audio(&p.data, p.pts - self.base);
+                    for (i, tail) in tail.into_iter().enumerate() {
+                        for p in tail.and_then(track::Clip::complete).iter().flat_map(|c| &c.packets) {
+                            w.audio(i, &p.data, p.pts - self.base);
+                        }
                     }
                     break why;
                 }

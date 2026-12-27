@@ -12,6 +12,10 @@ o se cierra Clippy de golpe, lo grabado se recupera al volver a abrirlo.
 Se le puede sumar la cámara, siempre o solo mientras se graba, en el lugar y del tamaño que se elija. La achica y la pone
 sobre la pantalla la placa, en la misma pasada que convierte el video.
 
+El juego, Discord, la música, el micrófono y el resto se guardan además en pistas aparte, y en el editor se puede sacar la
+que uno quiera. La primera pista es la mezcla de todo, así el video se escucha entero en cualquier lado. "Música" es un programa
+aparte, como Spotify: lo que suena en el navegador va con el resto.
+
 Descarga y novedades en [clpy.vercel.app](https://clpy.vercel.app). Las versiones se publican en
 los [Releases](https://github.com/MorguiMateo/clippy/releases) de este repo, que es donde las busca
 el actualizador automático.
@@ -52,6 +56,8 @@ Solo con `--features devtools`:
 | `--test-scene <seg> [ms=<n>] [fps=<n>] [pasadas=<n>] [vram] [cpu] [oculto] [chica]` | La imagen que graban los benchmarks: cambia entera en cada cuadro y ocupa la placa lo que se le pida (`ms` por cuadro; sin `fps`, al 100 %). Corré una copia del exe con otro nombre para que cuente como juego. |
 | `--test-gpu-hang` | Cuelga la placa hasta que Windows corta a este proceso (unos 5 s): congela la pantalla y puede cerrar otros programas. |
 | `--test-mic` | Cuánto audio entrega cada micrófono en 3 s. |
+| `--test-tone <hz> <seg> [volumen] [salida]` | Un programa que hace sonar un tono (0: ruido). Una copia del exe llamada `Discord.exe` o `Spotify.exe` hace de ese programa. Con `CLIPPY_TEST_SOUNDS=<pid>`, la grabadora oye solo lo que abrió ese proceso; `CLIPPY_TEST_GAME=<pid>` y `CLIPPY_TEST_MIC=<pid>` hacen de juego y de micrófono: así se prueban las pistas sin grabar lo que suena en la PC. |
+| `--test-sounds <archivo> <hz>...` | En qué pista del archivo está cada tono, qué tan fuerte y desde cuándo hasta cuándo. |
 | `--test-download` | Descarga la versión publicada como el botón "Actualizar". |
 | `--test-export`, `--test-frame`, `--test-strip` | Pruebas del editor (ver `src/editor/devtools.rs`). |
 | `--settings` o `--editor` con `CLIPPY_TEST_WINDOW=<ancho>x<alto>` | La ventana se abre de ese tamaño y sin maximizar, para ver cómo queda angosta (`760x560` es la de ajustes más chica). |
@@ -282,10 +288,12 @@ src/
   record/          grabación
     recorder.rs    hilo de grabación: captura -> encoder -> buffer -> guardar
     game.rs        qué es "el juego" (ventana en pantalla completa), para video y audio
+    apps.rs        qué programas abiertos son Discord o de música, para sus pistas de audio
     cursor.rs      el cursor del mouse sobre la imagen del escritorio (en la GPU, antes de pasarla a NV12)
     camera.rs      la cámara: se lee en su hilo y se sube a la placa, que la pone en el video (convert.rs)
     recording.rs   la grabación larga: el hilo que escribe el archivo y recuperar las cortadas
-    track.rs       la pista de audio de los clips: mezcla los canales y la comprime a AAC (aac.rs) mientras graba
+    track.rs       las pistas de audio: la mezcla y las separadas, comprimidas a AAC (aac.rs) mientras se graba
+    sounds.rs      sonidos simulados para probar las pistas (solo con devtools)
     dma.rs         copia de la imagen por el motor de copia de la placa, para cuando el juego la tiene al 100 %
     watch.rs       vigila al hilo de grabación: si se cuelga, sigue con otro
     capture.rs, convert.rs, encoder.rs, audio.rs, mux.rs, clock.rs

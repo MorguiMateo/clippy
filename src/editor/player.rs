@@ -15,7 +15,7 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
-use super::media::{self, d3d_manager, pack, reader, seek, AUDIO, EOS, VIDEO};
+use super::media::{self, d3d_manager, pack, reader, seek, EOS, VIDEO};
 use crate::mf::{self, frames_at, Mf, FRAME_BYTES};
 
 /// Reloj de reproducción compartido (100 ns): si avanza, desde dónde y cuándo, y a qué velocidad (1 = normal).
@@ -83,15 +83,15 @@ pub struct Player {
 }
 
 impl Player {
-    /// Con `video` solo se decodifica la imagen (una pieza de una pista de video); sin él, solo el sonido.
-    pub fn open(path: PathBuf, probe: &media::Probe, ctx: egui::Context, video: bool) -> Player {
+    /// Con `sound` solo se decodifica esa pista de sonido (ver `media::Clip::sound`); sin él, solo la imagen.
+    pub fn open(path: PathBuf, probe: &media::Probe, ctx: egui::Context, sound: Option<usize>) -> Player {
         let clock = Arc::new(Clock::new());
         let shared = Arc::new(Shared::default());
         // Vista previa a 960 px de ancho como máximo: alcanza y es liviana.
         let pw = probe.width.clamp(2, 960) & !1;
         let ph = ((pw as u64 * probe.height as u64 / probe.width.max(1) as u64) as u32).max(2) & !1;
 
-        let vtx = video.then(|| {
+        let vtx = sound.is_none().then(|| {
             let (vtx, vrx) = mpsc::channel();
             let (path, clock, shared, ctx) = (path.clone(), clock.clone(), shared.clone(), ctx.clone());
             std::thread::spawn(move || video_thread(path, pw, ph, clock, vrx, shared, ctx));
@@ -99,14 +99,12 @@ impl Player {
         });
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let speed = Arc::new(AtomicU64::new(1.0f64.to_bits()));
-        let atx = if !video && probe.audio.is_some() {
+        let atx = sound.filter(|_| probe.audio.is_some()).map(|sound| {
             let (atx, arx) = mpsc::channel();
             let (path, gain, speed) = (path.clone(), gain.clone(), speed.clone());
-            std::thread::spawn(move || audio_thread(path, arx, gain, speed));
-            Some(atx)
-        } else {
-            None
-        };
+            std::thread::spawn(move || audio_thread(path, sound, arx, gain, speed));
+            atx
+        });
         Player { clock, shared, duration: probe.duration, gain, speed, vtx, atx }
     }
 
@@ -388,9 +386,9 @@ fn video_thread(path: PathBuf, w: u32, h: u32, clock: Arc<Clock>, rx: Receiver<V
 
 // --- Audio ------------------------------------------------------------------------
 
-fn audio_thread(path: PathBuf, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: Arc<AtomicU64>) {
+fn audio_thread(path: PathBuf, sound: usize, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: Arc<AtomicU64>) {
     let _mf = Mf::init();
-    let r = unsafe { audio_setup(&path) };
+    let r = unsafe { audio_setup(&path, sound) };
     let Ok((r, client, render, bufsize)) = r else {
         // Sin audio (dispositivo o formato): el video sigue igual.
         for _ in rx.iter() {}
@@ -421,7 +419,7 @@ fn audio_thread(path: PathBuf, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: 
                     let _ = client.Stop();
                     let _ = client.Reset();
                     feed = Feed { skip_until: pos, ..Feed::default() };
-                    let _ = seek(&r, pos);
+                    let _ = seek(&r.0, pos);
                     playing = true;
                     fill(&r, &render, bufsize, &client, &mut feed, f32::from_bits(gain.load(Ordering::Relaxed)), f64::from_bits(speed.load(Ordering::Relaxed)));
                     let _ = client.Start();
@@ -444,11 +442,10 @@ fn audio_thread(path: PathBuf, rx: Receiver<ACmd>, gain: Arc<AtomicU32>, speed: 
     }
 }
 
-unsafe fn audio_setup(path: &std::path::Path) -> Result<(IMFSourceReader, IAudioClient, IAudioRenderClient, u32)> {
-    let r = reader(path, false, None, false)?;
-    r.SetStreamSelection(media::ANY, false)?;
-    r.SetStreamSelection(AUDIO, true)?;
-    r.SetCurrentMediaType(AUDIO, None, &mf::pcm_type()?)?;
+type AudioOut = ((IMFSourceReader, u32), IAudioClient, IAudioRenderClient, u32);
+
+unsafe fn audio_setup(path: &std::path::Path, sound: usize) -> Result<AudioOut> {
+    let r = media::pcm_reader(path, sound)?;
 
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -479,14 +476,14 @@ struct Feed {
 
 /// Llena lo que haya libre en la placa de sonido. A otra velocidad (`speed`), cada cuadro que sale mezcla los dos
 /// cuadros del archivo entre los que cae.
-unsafe fn fill(r: &IMFSourceReader, render: &IAudioRenderClient, bufsize: u32, client: &IAudioClient, feed: &mut Feed, gain: f32, speed: f64) {
+unsafe fn fill((r, stream): &(IMFSourceReader, u32), render: &IAudioRenderClient, bufsize: u32, client: &IAudioClient, feed: &mut Feed, gain: f32, speed: f64) {
     let Ok(pad) = client.GetCurrentPadding() else { return };
     let free = (bufsize - pad) as usize;
     let Feed { queue, eos, skip_until, frac } = feed;
     let need = (*frac + free as f64 * speed).ceil() as usize + 2;
     while queue.len() / FRAME_BYTES < need && !*eos {
         let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-        if r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
+        if r.ReadSample(*stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
             *eos = true;
             break;
         }

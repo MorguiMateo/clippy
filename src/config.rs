@@ -218,6 +218,8 @@ pub struct Config {
     pub mic_audio: bool,
     pub mic_volume: u32,
     pub mic_device: String,
+    /// Guardar, además de la mezcla, cada sonido en su pista (ver `record::track::Stem`).
+    pub separate_audio: bool,
     pub capture_mode: CaptureMode,
     /// Monitor que se graba ("\\.\DISPLAY2", como lo nombra Windows); vacío = automático (el del juego o el
     /// de la ventana activa). Si ese monitor no está conectado, también automático.
@@ -306,6 +308,7 @@ impl Default for Config {
             mic_audio: false,
             mic_volume: 100,
             mic_device: String::new(),
+            separate_audio: true,
             capture_mode: CaptureMode::Screen,
             cursor: false,
             sound_on_save: true,
@@ -388,10 +391,11 @@ impl Config {
     }
 
     /// RAM aproximada mientras graba (MB), como la muestra el Administrador de tareas: la app en sí
-    /// (unos 40 MB), el audio (una pista AAC) y el video. El encoder casi nunca llega al bitrate elegido
+    /// (unos 40 MB), el audio (una pista AAC y, si van separadas, una por cada sonido) y el video. El encoder casi nunca llega al bitrate elegido
     /// (solo con mucho movimiento), así que se cuenta una décima parte: da un número realista, no el máximo.
     pub fn typical_ram_mb(&self) -> u32 {
-        let audio = self.audio_on() as u32 * self.seconds * crate::mf::AAC_BYTES_PER_SECOND / 1_000_000;
+        let apart = if self.separate_audio { self.game_audio as u32 + self.desktop_audio as u32 + self.mic_audio as u32 } else { 0 };
+        let audio = (self.audio_on() as u32 + apart) * self.seconds * crate::mf::AAC_BYTES_PER_SECOND / 1_000_000;
         let video = self.video.codec.bitrate(self.video.bitrate_mbps) / 1_000_000 * self.seconds / 80;
         (40 + audio + video).div_ceil(10) * 10
     }

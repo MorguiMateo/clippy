@@ -40,6 +40,13 @@ pub enum Source {
     Mic(String),
 }
 
+impl Source {
+    /// La captura es de un programa (o de todos menos uno), no de un dispositivo.
+    pub fn by_process(&self) -> bool {
+        matches!(self, Source::Only(_) | Source::AllBut(_))
+    }
+}
+
 /// Una captura abierta. Su hilo lee los paquetes y `poll` los pasa al buffer desde el hilo de grabación.
 pub struct Audio {
     pub source: Source,
@@ -128,6 +135,10 @@ fn downmix(channels: u16, mask: u32) -> Vec<(f32, f32)> {
         .take(channels as usize)
         .collect()
 }
+
+/// Lo capturado se guarda a la mitad: así lo que suena a la vez en un canal (música fuerte más Discord) puede pasarse del
+/// máximo sin recortarse. Lo deshace `AudioBuf::mix_into`.
+const HEADROOM: f32 = 0.5;
 
 impl Audio {
     /// Abre la captura y le deja la lectura a un hilo propio.
@@ -272,8 +283,9 @@ impl Client {
                         l += x * gl;
                         r += x * gr;
                     }
-                    out.push((l.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    out.push((r.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    // El `as` recorta lo que no entra.
+                    out.push((l * HEADROOM * 32767.0).round() as i16);
+                    out.push((r * HEADROOM * 32767.0).round() as i16);
                 }
                 out
             });
@@ -410,6 +422,142 @@ impl DefaultOutput {
     }
 }
 
+/// Frames de cada paquete de una captura por proceso.
+const PACKET: i64 = RATE / 100;
+
+/// Corrimientos que se prueban: de a un paquete, los primeros `SHIFTS / 2` para atrás.
+const SHIFTS: usize = 8;
+
+/// Cada vez que un programa empieza o deja de sonar, Windows entrega la captura que lo incluye en silencio por 31 ms.
+const HOLE: i64 = 4 * PACKET;
+
+/// Cuánto corrida está la captura de un programa (`one`) respecto de la de todo (`all`), que también lo incluye, para poder
+/// restarlo de ahí y que quede el resto.
+///
+/// Windows reparte a las dos el mismo sonido, bit por bit y en los mismos paquetes, pero la marca de cada captura depende del
+/// momento en que se abrió, y cuando cualquier programa empieza o deja de sonar la de `all` se corta un momento (`HOLE`),
+/// salta y a veces pierde un paquete. Así que el corrimiento vale por tramos, de un salto al siguiente. En cada uno los
+/// paquetes empiezan en el mismo lugar: quedan unos pocos corrimientos posibles, y el verdadero es con el que más se parecen.
+#[derive(Default)]
+pub struct Align {
+    spans: VecDeque<Span>,
+    /// Los últimos tramos seguidos de cada captura que ya se tuvieron en cuenta.
+    runs: (Option<i64>, Option<i64>),
+    /// Hasta dónde se comparó, en `one`.
+    seen: i64,
+}
+
+/// Dónde empieza un tramo: el frame de la captura que saltó.
+#[derive(Clone, Copy)]
+enum Edge {
+    All(i64),
+    One(i64),
+}
+
+impl Edge {
+    /// Ese lugar en `all`, con el corrimiento `shift`.
+    fn in_all(self, shift: i64) -> i64 {
+        match self {
+            Edge::All(at) => at,
+            Edge::One(at) => at + shift,
+        }
+    }
+}
+
+struct Span {
+    from: Edge,
+    /// Los frames de `all` en silencio con los que empieza: ahí no está lo que suena en `one`, no hay nada que restar.
+    hole: i64,
+    /// El corrimiento más chico de los que se prueban.
+    base: i64,
+    /// El del tramo anterior: mientras no haya con qué comparar, el que quede más cerca.
+    near: i64,
+    /// Parecido con cada corrimiento: lo último pesa más.
+    like: [f32; SHIFTS],
+}
+
+impl Span {
+    /// Lo que suena en `one` en el frame `f` está en `all` en `f + shift()`.
+    fn shift(&self) -> i64 {
+        let at = |k: usize| self.base + k as i64 * PACKET;
+        let near = (0..SHIFTS).min_by_key(|&k| (at(k) - self.near).abs()).unwrap_or(0);
+        let best = (0..SHIFTS).max_by(|&a, &b| self.like[a].total_cmp(&self.like[b])).unwrap_or(near);
+        // Un tono parejo se parece a sí mismo en varios lugares: solo se cambia si el otro es claramente mejor.
+        at(if self.like[best] > self.like[near] * 1.02 { best } else { near })
+    }
+}
+
+impl Align {
+    /// Compara lo que llegó desde la última vez.
+    pub fn update(&mut self, all: &AudioBuf, one: &AudioBuf) {
+        let reach = SHIFTS as i64 / 2 * PACKET;
+        let end = (all.end() - reach).min(one.end()) - PACKET;
+        // Un salto de `all` se mira cuando ya llegó todo su corte.
+        let mut edges: Vec<(Run, bool)> = all.runs.iter().filter(|r| Some(r.at) > self.runs.0 && r.at + HOLE <= all.end()).map(|r| (*r, true)).collect();
+        edges.extend(one.runs.iter().filter(|r| Some(r.at) > self.runs.1).map(|r| (*r, false)));
+        edges.sort_by_key(|e| e.0.at);
+        for (Run { cut, at }, of_all) in edges {
+            let (from, hole) = if of_all {
+                self.runs.0 = Some(at);
+                (Edge::All(cut), at - cut + all.quiet(at, HOLE))
+            } else {
+                self.runs.1 = Some(at);
+                (Edge::One(at), 0)
+            };
+            let near = self.spans.back().map_or(0, Span::shift);
+            let base = (self.runs.0.unwrap_or(0) - self.runs.1.unwrap_or(0)).rem_euclid(PACKET) - reach;
+            self.spans.push_back(Span { from, hole, base, near, like: [0.0; SHIFTS] });
+        }
+        if end - self.seen > RATE {
+            self.seen = end - PACKET;
+        }
+        while self.seen + PACKET <= end {
+            let at = self.seen;
+            self.seen += PACKET;
+            let x = steps(one, at, PACKET);
+            if x.iter().all(|v| *v == 0.0) {
+                continue;
+            }
+            // Lo que sonó durante el corte (y un paquete más, que se puede haber perdido) no cuenta.
+            let starts = |s: &Span| match s.from {
+                Edge::All(p) => p + s.hole - s.near + PACKET,
+                Edge::One(p) => p,
+            };
+            let Some(s) = self.spans.iter_mut().rev().find(|s| starts(s) <= at) else { continue };
+            let around = steps(all, at + s.base, (SHIFTS as i64) * PACKET);
+            for (k, like) in s.like.iter_mut().enumerate() {
+                let y = &around[k * PACKET as usize * 2..];
+                *like = *like * 0.99 + x.iter().zip(y).map(|(a, b)| a * b).sum::<f32>();
+            }
+        }
+    }
+
+    /// Los tramos de `from..to` (frames de `all`) y el corrimiento de cada uno.
+    pub fn spans(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, i64, i64)> + '_ {
+        self.spans.iter().enumerate().filter_map(move |(i, s)| {
+            let shift = s.shift();
+            let end = self.spans.get(i + 1).map_or(to, |n| n.from.in_all(shift));
+            let (a, b) = ((s.from.in_all(shift) + s.hole).max(from), end.min(to));
+            (a < b).then_some((a, b, shift))
+        })
+    }
+
+    /// Olvida los tramos que terminan antes de `frame`.
+    pub fn trim_before(&mut self, frame: i64) {
+        while self.spans.get(1).is_some_and(|n| n.from.in_all(n.near) < frame) {
+            self.spans.pop_front();
+        }
+    }
+}
+
+/// Lo que cambia el sonido de una muestra a la siguiente en `n` frames desde `at`, de -1 a 1: comparar eso, y no el
+/// sonido, evita que un grave largo se parezca a sí mismo en cualquier lugar.
+fn steps(buf: &AudioBuf, at: i64, n: i64) -> Vec<f32> {
+    let mut v = vec![0.0; (n as usize + 1) * 2];
+    buf.mix_into(&mut v, at - 1, 1.0 / 32768.0);
+    (2..v.len()).map(|i| v[i] - v[i - 2]).collect()
+}
+
 /// Frames por bloque de sonido: se cierran de a un segundo.
 const BLOCK: usize = RATE as usize;
 
@@ -428,6 +576,15 @@ impl Block {
     }
 }
 
+/// Un tramo de paquetes seguidos en el buffer.
+#[derive(Clone, Copy)]
+struct Run {
+    /// Hasta dónde llegaba lo anterior.
+    cut: i64,
+    /// Dónde empieza su primer paquete.
+    at: i64,
+}
+
 /// Buffer de audio de un canal (PCM estéreo de 48 kHz) en bloques, hasta que se mezcla: el silencio no ocupa memoria y
 /// descartar lo viejo suelta bloques enteros. Las posiciones son frames desde t0.
 #[derive(Default)]
@@ -438,6 +595,11 @@ pub struct AudioBuf {
     blocks: VecDeque<(i64, Block)>,
     /// El sonido que todavía no completa un bloque: va a continuación del último.
     tail: Vec<i16>,
+    /// Dónde empieza cada tramo de paquetes seguidos: ahí la marca no fue la que tocaba (la captura se cortó, saltó o se
+    /// abrió otra).
+    runs: VecDeque<Run>,
+    /// La marca que le toca al próximo paquete.
+    next: i64,
 }
 
 impl AudioBuf {
@@ -482,23 +644,43 @@ impl AudioBuf {
         }
     }
 
-    pub fn push_at(&mut self, pos: i64, samples: Option<&[i16]>, frames: usize) {
+    /// Agrega un paquete que empieza en `pos`. Un hueco de hasta un `PACKET` es de la marca, no del sonido: el paquete va a
+    /// continuación del anterior.
+    fn push_at(&mut self, pos: i64, samples: Option<&[i16]>, frames: usize) {
         if self.blocks.is_empty() && self.tail.is_empty() {
             self.start = pos;
         }
-        let end = self.end();
+        let cut = self.end();
         let mut skip = 0usize;
-        if pos > end + RATE / 100 {
+        if pos > cut + PACKET {
             // Hueco (no sonaba nada): silencio para mantener la sincronía.
-            self.silence((pos - end) as usize);
-        } else if pos < end - RATE / 50 {
+            self.silence((pos - cut) as usize);
+        } else if pos < cut - 2 * PACKET {
             // Vamos adelantados: descartar la parte superpuesta.
-            skip = ((end - pos) as usize).min(frames);
+            skip = ((cut - pos) as usize).min(frames);
         }
+        if (pos - self.next).abs() > 1 || self.runs.is_empty() {
+            self.runs.push_back(Run { cut, at: self.end() - skip as i64 });
+        }
+        self.next = pos + frames as i64;
         match samples {
             Some(s) => self.sound(&s[skip * 2..]),
             None => self.silence(frames - skip),
         }
+    }
+
+    /// El pico del tramo, de 32767 (más si se pasa).
+    pub fn peak(&self, from: i64, to: i64) -> f32 {
+        let mut v = vec![0.0; (to - from) as usize * 2];
+        self.mix_into(&mut v, from, 1.0);
+        v.iter().fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    /// Cuántos frames de los primeros `max` desde `from` están en silencio.
+    fn quiet(&self, from: i64, max: i64) -> i64 {
+        let mut v = vec![0.0; max as usize * 2];
+        self.mix_into(&mut v, from, 1.0);
+        v.iter().position(|x| *x != 0.0).map_or(max, |i| i as i64 / 2)
     }
 
     /// Descarta los bloques que terminan antes de `frame` (el que lo contiene queda entero).
@@ -511,12 +693,17 @@ impl AudioBuf {
             self.start = end;
             self.blocks.pop_front();
         }
+        // Queda el tramo de lo que sigue guardado.
+        while self.runs.get(1).is_some_and(|r| r.at <= frame) {
+            self.runs.pop_front();
+        }
     }
 
     /// Suma en `out` (estéreo intercalado, que empieza en el frame `from`) lo grabado en ese tramo,
-    /// multiplicado por `gain`. El silencio no suma nada.
+    /// al volumen `gain` (1 = como sonaba). El silencio no suma nada.
     #[inline(never)] // se llama por tramo: copiarlo en cada llamada agranda el exe sin ganar nada
     pub fn mix_into(&self, out: &mut [f32], from: i64, gain: f32) {
+        let gain = gain / HEADROOM;
         let to = from + (out.len() / 2) as i64;
         let first = self.blocks.partition_point(|(at, b)| at + b.frames() as i64 <= from);
         let sound = self.blocks.range(first..).filter_map(|(at, b)| match b {

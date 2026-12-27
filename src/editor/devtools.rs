@@ -8,7 +8,7 @@ use eframe::egui;
 
 use super::library;
 use super::media::{self, Clip, Edit, Frame, Progress, Sizing};
-use crate::mf::Mf;
+use crate::mf::{self, Mf};
 use super::player::Player;
 use super::timeline::{Piece, Track, TrackKind};
 use super::EditorApp;
@@ -16,6 +16,7 @@ use super::EditorApp;
 /// Pruebas sin ventana:
 /// `--test-export <salida.mp4> <pista> <archivo> <ini_s> <fin_s> [<pista> <archivo> <ini_s> <fin_s> ...]` (ver `parts`)
 /// `--test-frame <archivo> <t_s> <salida.ppm>`
+/// `--test-sounds <archivo> <hz>...`: en qué pista de sonido está cada tono (múltiplo de 50 Hz; 0 = todo), qué tan fuerte y cuándo
 fn secs(s: &str) -> i64 {
     (s.parse::<f64>().unwrap_or(0.0) * 1e7) as i64
 }
@@ -34,6 +35,12 @@ fn test_ratio() -> Option<media::Ratio> {
     let v = std::env::var("CLIPPY_RATIO").ok()?;
     let (w, h) = v.split_once(':')?;
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Con CLIPPY_PARTS="1,3", el sonido separado y solo esas pistas del archivo (ver `Clip::sound`).
+fn test_parts() -> Option<Vec<usize>> {
+    let v = std::env::var("CLIPPY_PARTS").ok()?;
+    Some(v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
 }
 
 /// Piezas por pista ("v1", "a1"...), ordenadas por inicio y con sus fundidos cruzados. Cada parte:
@@ -59,7 +66,7 @@ fn parts(args: &[String]) -> BTreeMap<String, Vec<Clip>> {
             let src_in = secs(&c[2]);
             let len = if speed > 0.0 { ((secs(&c[3]) - src_in) as f64 / speed) as i64 } else { secs(&c[3]) - src_in };
             let frame = test_frame();
-            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
+            let clip = Clip { id: k as u64 + 1, path: PathBuf::from(&c[1]), sound: 0, start, len, src_in, speed, fade, xfade: (0, 0), gain, curves: Default::default(), frame };
             tracks.entry(n).or_default().push(clip);
         }
     }
@@ -94,7 +101,7 @@ impl EditorApp {
                 self.next_id += 1;
                 let link = if shared(c.id) { 1000 + c.id } else { 0 };
                 let (fade_in, fade_out) = c.fade;
-                let p = Piece { id: self.next_id, path: c.path.clone(), start: c.start, len: c.len, src_in: c.src_in, speed: c.speed, gain: c.gain, muted: false, link, fade_in, fade_out, curves: c.curves, frame: c.frame };
+                let p = Piece { id: self.next_id, path: c.path.clone(), start: c.start, len: c.len, src_in: c.src_in, speed: c.speed, gain: c.gain, muted: false, link, fade_in, fade_out, curves: c.curves, frame: c.frame, parts: test_parts().filter(|_| kind == TrackKind::Audio) };
                 self.tracks[ti].clips.push(p);
                 self.loader.want_strip(&c.path);
             }
@@ -108,6 +115,52 @@ impl EditorApp {
     }
 }
 
+/// Volumen (0 a 1) del tono `hz` (0 = de todo) en cada tramo de 20 ms de una pista de sonido.
+fn tone_levels(path: &std::path::Path, sound: usize, hz: f64) -> anyhow::Result<Vec<f64>> {
+    let mut pcm: Vec<f64> = Vec::new();
+    unsafe {
+        let (r, stream) = media::pcm_reader(path, sound)?;
+        loop {
+            let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
+            r.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
+            if let Some(s) = s {
+                pcm.resize(pcm.len().max(mf::frames_at(ts) as usize), 0.0);
+                pcm.extend(mf::sample_bytes(&s)?.as_chunks::<{ mf::FRAME_BYTES }>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 / 32768.0));
+            }
+            if flags & media::EOS != 0 {
+                break;
+            }
+        }
+    }
+    let step = std::f64::consts::TAU * hz / mf::RATE as f64;
+    let level = |w: &[f64]| {
+        if hz == 0.0 {
+            return (w.iter().map(|v| v * v).sum::<f64>() / w.len() as f64).sqrt();
+        }
+        let (re, im) = w.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| (re + v * (step * i as f64).cos(), im + v * (step * i as f64).sin()));
+        (re * re + im * im).sqrt() * 2.0 / w.len() as f64
+    };
+    Ok(pcm.chunks(mf::RATE as usize / 50).map(level).collect())
+}
+
+fn test_sounds(path: &std::path::Path, tones: &[String]) -> anyhow::Result<()> {
+    let probe = media::probe(path)?;
+    println!("video: {:.2} s", probe.duration as f64 / 1e7);
+    let names = std::iter::once("(primera)").chain(probe.parts.iter().map(String::as_str));
+    for (sound, name) in names.enumerate() {
+        println!("{name}");
+        for hz in tones.iter().filter_map(|h| h.parse().ok()) {
+            let v = tone_levels(path, sound, hz)?;
+            let loud = v.iter().copied().fold(0.0, f64::max);
+            // Tramos en los que suena.
+            let on: Vec<usize> = (0..v.len()).filter(|&i| v[i] > 0.005).collect();
+            let runs: Vec<String> = on.chunk_by(|a, b| b - a < 5).map(|r| format!("{:.2}-{:.2}", r[0] as f64 / 50.0, (r[r.len() - 1] + 1) as f64 / 50.0)).collect();
+            println!("  {hz} Hz: {:.1} dB  {}", 20.0 * loud.max(1e-6).log10(), runs.join(" "));
+        }
+    }
+    Ok(())
+}
+
 pub fn test_cli(args: &[String]) -> i32 {
     let _mf = Mf::init();
     match args.first().map(|s| s.as_str()) {
@@ -119,7 +172,8 @@ pub fn test_cli(args: &[String]) -> i32 {
                 if name.starts_with('v') {
                     edit.video.push(list);
                 } else {
-                    edit.audio.push(list);
+                    let sounds = test_parts().unwrap_or(vec![0]);
+                    edit.audio.push(list.iter().flat_map(|c| sounds.iter().map(|&sound| Clip { sound, ..c.clone() })).collect());
                 }
             }
             let cfg = crate::config::load();
@@ -151,8 +205,8 @@ pub fn test_cli(args: &[String]) -> i32 {
             let pr = media::probe(&path).unwrap();
             println!("probe: {:?}", t.elapsed());
             let t = Instant::now();
-            let w = media::waveform(&path).unwrap();
-            println!("forma de onda ({} valores): {:?}", w.len(), t.elapsed());
+            let w = media::waveform(&path, 0).unwrap();
+            println!("forma de onda ({} valores; pistas aparte: {:?}): {:?}", w.len(), pr.parts, t.elapsed());
             let t = Instant::now();
             let k = media::keyframes(&path).unwrap();
             println!("fotogramas clave ({}): {:?}", k.len(), t.elapsed());
@@ -189,10 +243,17 @@ pub fn test_cli(args: &[String]) -> i32 {
             }
             0
         }
+        Some("--test-sounds") => match test_sounds(&PathBuf::from(&args[1]), &args[2..]) {
+            Ok(()) => 0,
+            Err(e) => {
+                println!("ERROR {e:?}");
+                1
+            }
+        },
         Some("--test-frame") => {
             let path = PathBuf::from(&args[1]);
             let probe = media::probe(&path).unwrap();
-            let p = Player::open(path, &probe, egui::Context::default(), true);
+            let p = Player::open(path, &probe, egui::Context::default(), None);
             std::thread::sleep(Duration::from_millis(800));
             p.seek(secs(&args[2]));
             std::thread::sleep(Duration::from_millis(800));

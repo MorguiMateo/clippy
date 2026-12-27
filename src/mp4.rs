@@ -146,7 +146,10 @@ const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_000
 
 /// Lo que dura un paquete AAC, en muestras, y uno en silencio (estéreo): tapa los huecos del sonido.
 const AAC: u32 = 1024;
-const SILENCE: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
+pub const SILENCE: [u8; 9] = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
+
+/// Cómo se llama en el archivo la pista con todo el sonido junto. Las que siguen son lo mismo por separado.
+pub const MIX: &str = "Mix";
 
 /// Una muestra (un cuadro de video o un paquete de audio) de la parte que se está armando.
 struct Sample {
@@ -159,6 +162,7 @@ struct Sample {
 /// Una pista y el índice de lo que ya se escribió.
 struct Track {
     video: bool,
+    name: String,
     scale: u32,
     /// Tamaño del video (0 en la de audio).
     size: (u32, u32),
@@ -176,8 +180,8 @@ struct Track {
 }
 
 impl Track {
-    fn new(video: bool, scale: u32, size: (u32, u32), stsd: Vec<u8>) -> Self {
-        Self { video, scale, size, stsd, sizes: Vec::new(), durations: Vec::new(), keys: Vec::new(), chunks: Vec::new(), end: 0 }
+    fn new(video: bool, name: String, scale: u32, size: (u32, u32), stsd: Vec<u8>) -> Self {
+        Self { video, name, scale, size, stsd, sizes: Vec::new(), durations: Vec::new(), keys: Vec::new(), chunks: Vec::new(), end: 0 }
     }
 
     /// Suma al índice un tramo de muestras que quedó en `at`.
@@ -199,12 +203,22 @@ impl Track {
         }
     }
 
+    /// Una de las pistas separadas (ver `MIX`).
+    fn is_part(&self) -> bool {
+        !self.video && self.name != MIX
+    }
+
+    /// Suena algo en algún momento.
+    fn sounds(&self) -> bool {
+        self.sizes.iter().any(|&s| s != SILENCE.len() as u32)
+    }
+
     fn movie_time(&self) -> u64 {
         self.end * MOVIE_SCALE as u64 / self.scale as u64
     }
 
-    /// La caja `trak` (con las tablas vacías mientras no se escribió nada).
-    fn write(&self, o: &mut Vec<u8>, id: u32) {
+    /// La caja `trak` (con las tablas vacías mientras no se escribió nada). `on`: es una de las que tienen que sonar o verse.
+    fn write(&self, o: &mut Vec<u8>, id: u32, on: bool) {
         // Con más de 32 bits de duración (13 horas de video) las cajas de tiempo van en su versión de 64.
         let times = |o: &mut Vec<u8>, long: bool, middle: &[u32], d: u64| {
             let zero = if long { 16 } else { 8 };
@@ -219,11 +233,12 @@ impl Track {
         boxed(o, b"trak", |o| {
             let d = self.movie_time();
             let long = d > u32::MAX as u64;
-            // 3: prendida y parte de la película.
-            full(o, b"tkhd", long as u8, 3, |o| {
+            // Parte de la película (2) y prendida (1).
+            full(o, b"tkhd", long as u8, 2 + on as u32, |o| {
                 times(o, long, &[id, 0], d);
                 [0, 0].iter().for_each(|&v| put32(o, v));
-                [0, 0, if self.video { 0 } else { 0x0100 }, 0].iter().for_each(|&v| put16(o, v));
+                // Capa, grupo (las de audio son una u otra, no todas a la vez), volumen.
+                [0, !self.video as u16, if self.video { 0 } else { 0x0100 }, 0].iter().for_each(|&v| put16(o, v));
                 MATRIX.iter().for_each(|&v| put32(o, v));
                 put32(o, self.size.0 << 16);
                 put32(o, self.size.1 << 16);
@@ -239,7 +254,8 @@ impl Track {
                     put32(o, 0);
                     o.extend_from_slice(if self.video { b"vide" } else { b"soun" });
                     [0, 0, 0].iter().for_each(|&v| put32(o, v));
-                    o.extend_from_slice(if self.video { b"Video\0" } else { b"Audio\0" });
+                    o.extend_from_slice(self.name.as_bytes());
+                    o.push(0);
                 });
                 boxed(o, b"minf", |o| {
                     if self.video {
@@ -305,8 +321,29 @@ impl Track {
     }
 }
 
+/// Los nombres de las pistas de audio de un archivo, en orden.
+pub fn audio_names(path: &Path) -> Vec<String> {
+    let moov = read_moov(path).unwrap_or_default();
+    boxes(&moov).filter(|(t, _)| t == b"trak").filter_map(|(_, trak)| handler(trak)).filter(|(video, _)| !video).map(|(_, name)| name).collect()
+}
+
+/// Si una pista es de video, y su nombre. None si no es de video ni de audio.
+fn handler(trak: &[u8]) -> Option<(bool, String)> {
+    let h = child(child(trak, b"mdia")?, b"hdlr")?;
+    let video = match h.get(8..12)? {
+        b"vide" => true,
+        b"soun" => false,
+        _ => return None,
+    };
+    let name = h.get(24..)?.split(|&b| b == 0).next()?;
+    Some((video, String::from_utf8_lossy(name).into_owned()))
+}
+
 /// El índice del archivo. `parts`: el del principio, que avisa que los datos vienen en partes.
 fn moov(tracks: &[Track], parts: bool) -> Vec<u8> {
+    // Casi todos los programas hacen sonar la primera pista de audio, pero los de Windows, la última: con pistas separadas la
+    // mezcla figura en las dos puntas. Es la misma, sin copiar sus datos.
+    let last = tracks.iter().find(|t| !t.video && !t.is_part()).filter(|_| !parts && tracks.iter().any(Track::is_part));
     let mut o = Vec::new();
     boxed(&mut o, b"moov", |o| {
         let d = tracks.iter().map(Track::movie_time).max().unwrap_or(0);
@@ -321,10 +358,10 @@ fn moov(tracks: &[Track], parts: bool) -> Vec<u8> {
             o.extend_from_slice(&[0; 10]);
             MATRIX.iter().for_each(|&v| put32(o, v));
             o.extend_from_slice(&[0; 24]);
-            put32(o, tracks.len() as u32 + 1);
+            put32(o, tracks.len() as u32 + 2);
         });
-        for (i, t) in tracks.iter().enumerate() {
-            t.write(o, i as u32 + 1);
+        for (i, t) in tracks.iter().chain(last).enumerate() {
+            t.write(o, i as u32 + 1, !t.is_part() && i < tracks.len());
         }
         if parts {
             boxed(o, b"mvex", |o| {
@@ -501,7 +538,7 @@ pub fn nals(d: &[u8]) -> Vec<&[u8]> {
 /// Escribe una grabación. Lo que llega se junta en memoria hasta el próximo cuadro clave y va al disco como una parte.
 pub struct Writer {
     file: File,
-    /// El video y, si hay, el audio.
+    /// El video y las de audio.
     tracks: Vec<Track>,
     codec: Codec,
     /// Dónde está la caja vacía del principio.
@@ -510,21 +547,20 @@ pub struct Writer {
     at: u64,
     parts: u32,
     /// Lo que va en la próxima parte: las muestras de cada pista y sus bytes. La última muestra todavía no sabe cuánto dura.
-    open: [Vec<Sample>; 2],
-    data: [Vec<u8>; 2],
+    open: Vec<Vec<Sample>>,
+    data: Vec<Vec<u8>>,
     /// Dónde empieza el último cuadro.
     last: u64,
-    /// Dónde va el próximo paquete de audio.
-    sound: u64,
+    /// Dónde va el próximo paquete de cada pista de audio (la 0, la del video, no se usa).
+    sound: Vec<u64>,
 }
 
 impl Writer {
-    /// `audio`: la grabación lleva sonido.
-    pub fn create(path: &Path, video: &Video, audio: bool) -> Result<Self> {
-        let mut tracks = vec![Track::new(true, VIDEO_SCALE, (video.width, video.height), video.stsd()?)];
-        if audio {
-            tracks.push(Track::new(false, RATE as u32, (0, 0), aac_stsd()));
-        }
+    /// `audio`: el nombre de cada pista de sonido, primero la mezcla.
+    pub fn create(path: &Path, video: &Video, audio: &[&str]) -> Result<Self> {
+        let mut tracks = vec![Track::new(true, "Video".into(), VIDEO_SCALE, (video.width, video.height), video.stsd()?)];
+        tracks.extend(audio.iter().map(|&name| Track::new(false, name.into(), RATE as u32, (0, 0), aac_stsd())));
+        let n = tracks.len();
         let mut head = Vec::new();
         boxed(&mut head, b"ftyp", |o| {
             o.extend_from_slice(b"isom");
@@ -544,10 +580,10 @@ impl Writer {
             hole,
             at: head.len() as u64,
             parts: 0,
-            open: Default::default(),
-            data: Default::default(),
+            open: (0..n).map(|_| Vec::new()).collect(),
+            data: vec![Vec::new(); n],
             last: 0,
-            sound: 0,
+            sound: vec![0; n],
         })
     }
 
@@ -575,28 +611,26 @@ impl Writer {
         Ok(wrote)
     }
 
-    /// Un paquete AAC que empieza en `t` (100 ns desde el comienzo). Si se pisa con lo que ya hay (la pista de audio empezó de
-    /// nuevo) se descarta; si quedó un hueco, va en silencio.
-    pub fn audio(&mut self, data: &[u8], t: i64) {
-        if self.tracks.len() < 2 {
-            return;
-        }
+    /// Un paquete AAC de la pista de audio `i` (en el orden de `create`) que empieza en `t` (100 ns desde el comienzo). Si se pisa
+    /// con lo que ya hay (la pista empezó de nuevo) se descarta; si quedó un hueco, va en silencio.
+    pub fn audio(&mut self, i: usize, data: &[u8], t: i64) {
         // Las marcas vienen redondeadas: hasta medio paquete de diferencia es el que sigue.
         let half = AAC as u64 / 2;
         let t = t.max(0) as u64 * RATE as u64 / 10_000_000;
-        if t + half < self.sound {
+        let i = i + 1;
+        if t + half < self.sound[i] {
             return;
         }
-        while self.sound + half < t {
-            self.sound_packet(&SILENCE);
+        while self.sound[i] + half < t {
+            self.sound_packet(i, &SILENCE);
         }
-        self.sound_packet(data);
+        self.sound_packet(i, data);
     }
 
-    fn sound_packet(&mut self, data: &[u8]) {
-        self.data[1].extend_from_slice(data);
-        self.open[1].push(Sample { size: data.len() as u32, dur: AAC, key: false });
-        self.sound += AAC as u64;
+    fn sound_packet(&mut self, i: usize, data: &[u8]) {
+        self.data[i].extend_from_slice(data);
+        self.open[i].push(Sample { size: data.len() as u32, dur: AAC, key: false });
+        self.sound[i] += AAC as u64;
     }
 
     /// El último cuadro dura hasta `t`.
@@ -632,23 +666,25 @@ impl Writer {
                         for s in samples {
                             put32(o, s.dur);
                             put32(o, s.size);
-                            put32(o, if s.key || i == 1 { SYNC } else { NOT_SYNC });
+                            put32(o, if s.key || i > 0 { SYNC } else { NOT_SYNC });
                         }
                     });
                 });
             }
         });
         let data_at = head.len() as u64 + 8;
-        let place = |i: usize| data_at + if i == 0 { 0 } else { self.data[0].len() as u64 };
+        // Los datos de una pista van detrás de los de las anteriores.
+        let len = |tracks: &[Vec<u8>]| tracks.iter().map(|d| d.len() as u64).sum::<u64>();
+        let place = |i: usize| data_at + len(&self.data[..i]);
         for (at, i) in offsets {
             head[at..at + 4].copy_from_slice(&(place(i) as u32).to_be_bytes());
         }
-        put32(&mut head, (self.data[0].len() + self.data[1].len() + 8) as u32);
+        let size = len(&self.data) + 8;
+        put32(&mut head, size as u32);
         head.extend_from_slice(b"mdat");
         let r = (|| {
             self.file.write_all(&head)?;
-            self.file.write_all(&self.data[0])?;
-            self.file.write_all(&self.data[1])
+            self.data.iter().try_for_each(|d| self.file.write_all(d))
         })();
         if let Err(e) = r {
             self.file.set_len(self.at)?;
@@ -658,7 +694,7 @@ impl Writer {
         for i in 0..self.tracks.len() {
             self.tracks[i].add(self.at + place(i), &self.open[i]);
         }
-        self.at += head.len() as u64 + (self.data[0].len() + self.data[1].len()) as u64;
+        self.at = self.at + data_at + size - 8;
         self.clear();
         Ok(())
     }
@@ -674,24 +710,28 @@ impl Writer {
     }
 
     /// Escribe lo que falta y cierra el archivo como un MP4 común. `end`: dónde termina el último cuadro (100 ns). Si no entra lo
-    /// último, se cierra con lo que ya estaba.
-    pub fn finish(mut self, end: i64) -> Result<()> {
+    /// último, se cierra con lo que ya estaba. Devuelve los nombres de las pistas de audio que quedaron (ver `seal`).
+    pub fn finish(mut self, end: i64) -> Result<Vec<String>> {
         if !self.open[0].is_empty() {
             self.close_last(end.max(0) as u64 * VIDEO_SCALE as u64 / 10_000_000);
             if self.flush().is_err() {
                 self.clear();
             }
         }
-        seal(&mut self.file, &self.tracks, self.hole, self.at)
+        seal(&mut self.file, &mut self.tracks, self.hole, self.at)?;
+        Ok(self.tracks.into_iter().skip(1).map(|t| t.name).collect())
     }
 }
 
 /// Agrega el índice en `at` y junta las partes en una sola caja, que empieza en `hole`. En este orden: si se corta en el medio,
-/// sigue siendo un archivo en partes que `repair` sabe cerrar.
-fn seal(file: &mut File, tracks: &[Track], hole: u64, at: u64) -> Result<()> {
+/// sigue siendo un archivo en partes que `repair` sabe cerrar. De las pistas separadas quedan solo las que suenan, y si es una
+/// sola tampoco: sería igual a la mezcla.
+fn seal(file: &mut File, tracks: &mut Vec<Track>, hole: u64, at: u64) -> Result<()> {
     if tracks[0].sizes.is_empty() {
         bail!("sin video");
     }
+    let several = tracks.iter().filter(|t| t.is_part() && t.sounds()).count() > 1;
+    tracks.retain(|t| !t.is_part() || (several && t.sounds()));
     file.seek(SeekFrom::Start(at))?;
     file.write_all(&moov(tracks, false))?;
     file.sync_data()?;
@@ -739,20 +779,20 @@ pub fn repair(mut file: File) -> Result<bool> {
         return Ok(false);
     }
     file.set_len(at)?;
-    seal(&mut file, &tracks, hole.at, at)?;
+    seal(&mut file, &mut tracks, hole.at, at)?;
     Ok(true)
 }
 
 /// Una pista del índice del principio, con las tablas vacías.
 fn read_track(trak: &[u8]) -> Option<Track> {
     let mdia = child(trak, b"mdia")?;
-    let video = child(mdia, b"hdlr")?.get(8..12)? == b"vide";
+    let (video, name) = handler(trak)?;
     let body = child(child(child(mdia, b"minf")?, b"stbl")?, b"stsd")?;
     let mut stsd = Vec::new();
     boxed(&mut stsd, b"stsd", |o| o.extend_from_slice(body));
     let tkhd = child(trak, b"tkhd")?;
     let size = (be32(tkhd, tkhd.len() - 8)? >> 16, be32(tkhd, tkhd.len() - 4)? >> 16);
-    Some(Track::new(video, be32(child(mdia, b"mdhd")?, 12)?, size, stsd))
+    Some(Track::new(video, name, be32(child(mdia, b"mdhd")?, 12)?, size, stsd))
 }
 
 /// Las muestras de una parte: de qué pista, dónde empiezan (desde el `moof`) y cuáles son.

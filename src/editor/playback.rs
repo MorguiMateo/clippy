@@ -16,15 +16,16 @@ use super::EditorApp;
 pub(super) const UNKNOWN_FRAME: i64 = 166_667;
 /// Mientras se reproduce, las piezas que empiezan dentro de este tiempo ya se abren y se buscan.
 const PREROLL: i64 = 3_000_000;
-/// Reproductores sin usar que se guardan para la próxima pieza del mismo archivo.
-const IDLE_MAX: usize = 4;
+/// Reproductores sin usar que se guardan para la próxima pieza del mismo archivo: alcanzan para un clip con sus
+/// pistas de sonido separadas.
+const IDLE_MAX: usize = 6;
 
 /// Reproductor de una pieza (o, en `idle`, esperando otra del mismo archivo).
 pub(super) struct Voice {
     piece: u64,
     pub(super) path: PathBuf,
-    /// Muestra la imagen (si no, hace sonar el audio).
-    video: bool,
+    /// La pista de sonido del archivo que hace sonar; None = muestra la imagen.
+    sound: Option<usize>,
     player: Player,
     /// Ya arrancó a la par de la línea; si no, espera quieto en el inicio de la pieza.
     live: bool,
@@ -48,7 +49,7 @@ impl Layer {
 struct Want {
     id: u64,
     path: PathBuf,
-    video: bool,
+    sound: Option<usize>,
     /// Está bajo el cursor (si no, está por empezar).
     active: bool,
     src: i64,
@@ -147,14 +148,14 @@ impl EditorApp {
                 }
                 let gain = if !video && active { c.gain_at(t) } else { 0.0 };
                 let src = if active { c.src_at(t) } else { c.src_in };
-                want.push(Want { id: c.id, path: c.path.clone(), video, active, src, gain, speed: c.speed });
+                want.push(Want { id: c.id, path: c.path.clone(), sound: (!video).then_some(c.sound), active, src, gain, speed: c.speed });
             }
         }
 
         // Soltar lo que ya no hace falta.
         let mut i = 0;
         while i < self.voices.len() {
-            if want.iter().any(|w| w.id == self.voices[i].piece) {
+            if want.iter().any(|w| (w.id, w.sound) == (self.voices[i].piece, self.voices[i].sound)) {
                 i += 1;
                 continue;
             }
@@ -167,16 +168,16 @@ impl EditorApp {
         }
 
         for w in want {
-            let (vi, fresh) = match self.voices.iter().position(|v| v.piece == w.id) {
+            let (vi, fresh) = match self.voices.iter().position(|v| (v.piece, v.sound) == (w.id, w.sound)) {
                 Some(i) => (i, false),
                 None => {
-                    let reuse = self.idle.iter().position(|v| v.path == w.path && v.video == w.video);
+                    let reuse = self.idle.iter().position(|v| v.path == w.path && v.sound == w.sound);
                     let mut v = match reuse {
                         Some(k) => self.idle.remove(k),
                         None => {
                             let Some(pr) = self.loader.probe(&w.path) else { continue };
-                            let player = Player::open(w.path.clone(), &pr, self.ctx.clone(), w.video);
-                            Voice { piece: 0, path: w.path.clone(), video: w.video, player, live: false }
+                            let player = Player::open(w.path.clone(), &pr, self.ctx.clone(), w.sound);
+                            Voice { piece: 0, path: w.path.clone(), sound: w.sound, player, live: false }
                         }
                     };
                     v.piece = w.id;

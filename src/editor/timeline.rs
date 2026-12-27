@@ -3,6 +3,9 @@
 //! Un clip entra como dos piezas unidas, la imagen en una pista de video y el sonido en una de audio:
 //! se eligen, mueven, recortan, dividen, aceleran y borran juntas hasta que se las separa.
 //!
+//! El sonido de un clip que guardó sus pistas aparte se puede separar en ellas (`Piece::parts`): sigue siendo una
+//! sola pieza, así todas quedan siempre a la par, pero cada una se ve en su renglón y se puede sacar.
+//!
 //! Con el imán prendido, las piezas de cada pista quedan una detrás de la otra desde el inicio
 //! (si dos ya se fundían, siguen igual). Apagado, cada pieza queda donde se la suelta; si se
 //! superpone con otra de su pista, lo que se superponen es un fundido cruzado.
@@ -56,6 +59,8 @@ pub(super) struct Piece {
     pub(super) curves: (Curve, Curve),
     /// Cómo se ve su imagen en el lienzo (solo cuenta en las pistas de video).
     pub(super) frame: Frame,
+    /// Con el sonido separado, las pistas del archivo que quedan (ver `media::Clip::sound`); None = la mezcla.
+    pub(super) parts: Option<Vec<usize>>,
 }
 
 impl Piece {
@@ -132,6 +137,11 @@ impl Track {
     /// Lo que hay en esta pista se oye.
     pub(super) fn sounds(&self) -> bool {
         self.kind == TrackKind::Audio && !self.muted
+    }
+
+    /// En cuántos renglones se ve: uno, o los de la pieza con más pistas de sonido separadas.
+    pub(super) fn lines(&self) -> usize {
+        self.clips.iter().filter_map(|p| p.parts.as_ref()).map(Vec::len).fold(1, usize::max)
     }
 
     fn sort(&mut self) {
@@ -277,8 +287,22 @@ impl EditorApp {
         g
     }
 
-    /// La pieza está elegida, o unida a la elegida.
+    /// La pista de sonido elegida: la pieza (separada) en la que está y cuál es del archivo.
+    pub(super) fn selected_part(&self) -> Option<((usize, usize), usize)> {
+        let ((ti, i), part) = (self.selection()?, self.part?);
+        self.tracks[ti].clips[i].parts.as_ref()?.contains(&part).then_some(((ti, i), part))
+    }
+
+    /// El nombre de la pista de sonido `part` de un archivo ("Discord").
+    pub(super) fn part_name(&self, path: &Path, part: usize) -> String {
+        self.loader.probe(path).and_then(|p| p.parts.into_iter().nth(part - 1)).unwrap_or_default()
+    }
+
+    /// La pieza está elegida entera, o unida a la elegida.
     pub(super) fn is_selected(&self, p: &Piece) -> bool {
+        if self.selected_part().is_some() {
+            return false;
+        }
         let link = self.selection().map(|(ti, i)| self.tracks[ti].clips[i].link);
         self.selected == Some(p.id) || (p.link != 0 && link == Some(p.link))
     }
@@ -451,6 +475,7 @@ impl EditorApp {
             fade_out: 0,
             curves: (Curve::Linear, Curve::Linear),
             frame: Frame::default(),
+            parts: None,
         };
         if pr.audio.is_some() {
             p.link = self.new_id();
@@ -558,8 +583,13 @@ impl EditorApp {
         self.after_edit(at);
     }
 
+    /// Borra lo elegido: una pista de sonido separada o el clip entero.
     pub(super) fn delete_selected(&mut self) {
         let Some((ti, i)) = self.selection() else { return };
+        if let Some((at, part)) = self.selected_part() {
+            self.remove_part(at, part);
+            return;
+        }
         self.push_undo();
         let start = self.tracks[ti].clips[i].start;
         let magnet = self.prefs.magnet;
@@ -570,6 +600,56 @@ impl EditorApp {
         let track = &self.tracks[ti];
         self.selected = track.clips.get(i).or(track.clips.last()).map(|p| p.id);
         self.after_edit(start);
+    }
+
+    /// Saca la pista de sonido `part` de la pieza y elige la que sigue: apretar Supr de nuevo saca otra, pero nunca
+    /// el clip.
+    pub(super) fn remove_part(&mut self, (ti, i): (usize, usize), part: usize) {
+        self.push_undo();
+        let p = &mut self.tracks[ti].clips[i];
+        let Some(parts) = &mut p.parts else { return };
+        let Some(k) = parts.iter().position(|&x| x == part) else { return };
+        parts.remove(k);
+        self.part = parts.get(k).or(parts.last()).copied();
+        self.selected = self.part.map(|_| p.id);
+    }
+
+    /// Vuelve a poner una pista de sonido que se había sacado de la pieza.
+    pub(super) fn restore_part(&mut self, (ti, i): (usize, usize), part: usize) {
+        self.push_undo();
+        if let Some(parts) = &mut self.tracks[ti].clips[i].parts {
+            parts.push(part);
+            parts.sort_unstable();
+        }
+        let pos = self.pos();
+        self.after_edit(pos);
+    }
+
+    /// Lo elegido tiene su sonido guardado también en pistas aparte.
+    pub(super) fn can_separate(&self) -> bool {
+        let audio = self.selected_audio().map(|(ti, i)| &self.tracks[ti].clips[i]).filter(|p| !p.still());
+        audio.and_then(|p| self.loader.probe(&p.path)).is_some_and(|p| !p.parts.is_empty())
+    }
+
+    /// Qué hace ahora el botón de separar el sonido.
+    pub(super) fn separate_label(&self) -> &'static str {
+        if self.selected_audio().is_some_and(|(ti, i)| self.tracks[ti].clips[i].parts.is_some()) {
+            "Join audio tracks"
+        } else {
+            "Separate audio tracks"
+        }
+    }
+
+    /// Separa el sonido de lo elegido en las pistas que guardó Clippy o, si ya está separado, vuelve a la mezcla
+    /// entera (con lo que se había sacado).
+    pub(super) fn toggle_separate(&mut self) {
+        let Some((ti, i)) = self.selected_audio().filter(|_| self.can_separate()) else { return };
+        let count = self.loader.probe(&self.tracks[ti].clips[i].path).map_or(0, |p| p.parts.len());
+        self.push_undo();
+        let p = &mut self.tracks[ti].clips[i];
+        p.parts = if p.parts.is_some() { None } else { Some((1..=count).collect()) };
+        let pos = self.pos();
+        self.after_edit(pos);
     }
 
     /// Copia la pieza elegida (con su pareja) justo después de ella. Sin el imán, si ahí ya hay algo,
@@ -1020,11 +1100,14 @@ impl EditorApp {
                 .clips
                 .iter()
                 .zip(t.overlaps())
-                .map(|(p, xfade)| {
+                .flat_map(|(p, xfade)| {
                     let gain = if t.sounds() { p.eff_gain() } else { 0.0 };
-                    Clip {
+                    // Separado, suena cada pista que queda; la mezcla ya las tiene a todas y no se suma.
+                    let sounds = p.parts.clone().unwrap_or_else(|| vec![0]);
+                    sounds.into_iter().map(move |sound| Clip {
                         id: p.id,
                         path: p.path.clone(),
+                        sound,
                         start: p.start,
                         len: p.len,
                         src_in: p.src_in,
@@ -1034,7 +1117,7 @@ impl EditorApp {
                         gain,
                         curves: p.curves,
                         frame: p.frame,
-                    }
+                    })
                 })
                 .collect();
             match t.kind {

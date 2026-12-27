@@ -89,7 +89,8 @@ pub struct Info {
     pub thumbs: Vec<Thumb>,
     /// Miniaturas que la línea de tiempo muestra y todavía no llegaron (de izquierda a derecha): van primero.
     pub wanted: Vec<usize>,
-    pub wave: Option<Wave>,
+    /// Forma de onda de cada pista de sonido, primero la mezcla. Van llegando de a una.
+    pub waves: Vec<Wave>,
     pub keyframes: Option<Vec<i64>>,
     /// Tamaño y fecha del archivo cuando se leyó: si cambian, se vuelve a leer.
     stamp: Option<(u64, SystemTime)>,
@@ -238,14 +239,18 @@ pub(super) fn cover_image(p: &Path, pr: &Probe) -> Option<egui::ColorImage> {
     v.key_frame_before((pr.duration / 2).min(10_000_000)).ok().flatten()
 }
 
-/// Forma de onda de un clip que no la tiene en la caché (los importados): decodifica todo el audio.
+/// Formas de onda de un clip que no las tiene en la caché (los importados): decodifica todo el audio.
 fn wave(p: &Path, info: &Infos, ctx: &egui::Context) {
     let kf = info.lock().unwrap().get(p).and_then(|e| e.keyframes.clone());
     let kf = kf.unwrap_or_else(|| media::keyframes(p).unwrap_or_default());
-    let wave = media::waveform(p).unwrap_or_default();
-    crate::clipcache::save(p, &wave, &kf);
-    info.lock().unwrap().entry(p.to_path_buf()).or_default().wave = Some(wave);
-    ctx.request_repaint();
+    let parts = ensure_probe(p, info).map_or(0, |pr| pr.parts.len());
+    let mut waves = Vec::new();
+    for sound in 0..=parts {
+        waves.push(media::waveform(p, sound).unwrap_or_default());
+        info.lock().unwrap().entry(p.to_path_buf()).or_default().waves.clone_from(&waves);
+        ctx.request_repaint();
+    }
+    crate::clipcache::save(p, &waves, &kf);
 }
 
 /// Decodificadores de tira abiertos a la vez, como mucho: abrir uno tarda unos 300 ms, pero cada uno ocupa
@@ -305,7 +310,7 @@ impl Strip {
 /// archivo, que salen enseguida) y, si la forma de onda no está en la caché, la pide a su fila.
 fn start_strip(p: &Path, info: &Infos, waves: &Queue, ctx: &egui::Context) -> Option<Strip> {
     let pr = ensure_probe(p, info)?;
-    let (wave, kf) = match crate::clipcache::load(p) {
+    let (waves_ready, kf) = match crate::clipcache::load(p) {
         Some((w, k)) => (Some(w), k),
         None => (None, media::keyframes(p).unwrap_or_default()),
     };
@@ -315,8 +320,8 @@ fn start_strip(p: &Path, info: &Infos, waves: &Queue, ctx: &egui::Context) -> Op
         let e = i.entry(p.to_path_buf()).or_default();
         e.keyframes = Some(kf);
         e.thumbs = plan.clone();
-        match wave {
-            Some(w) => e.wave = Some(w),
+        match waves_ready {
+            Some(w) => e.waves = w,
             None => Loader::push(waves, p),
         }
     }

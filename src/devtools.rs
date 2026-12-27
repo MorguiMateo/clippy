@@ -18,7 +18,10 @@
 //!   hilos y handles que quedan después de cada vuelta (ver `perf::restart`).
 //! - `--test-mic`: cuánto audio entrega cada micrófono en 3 s.
 //! - `--test-download`: descarga la versión publicada como el botón "Actualizar".
-//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`: ver `editor::devtools`.
+//! - `--test-export`, `--test-frame`, `--test-strip`, `--test-covers`, `--test-sounds`: ver `editor::devtools`.
+//! - `--test-tone <hz> <segundos> [volumen] [salida]`: un programa que hace sonar un tono, para que haga de juego, de Discord o de
+//!   música (una copia del exe con ese nombre). Con `CLIPPY_TEST_SOUNDS=<pid>`, la grabadora solo oye lo que abrió ese proceso;
+//!   `CLIPPY_TEST_GAME=<pid>` y `CLIPPY_TEST_MIC=<pid>` hacen de juego y de micrófono (ver `record::sounds`).
 //! - `--test-hook <segundos>`: engancha con el hook de OBS el juego de mentira de `--test-fullscreen` (con `chica` no
 //!   tapa la pantalla) y anota cada segundo el color del centro de la imagen que llega.
 //! - `--test-fullscreen <ancho>x<alto> <segundos> [alttab] [oculto] [sinbordes] [chica]`: un juego de mentira en pantalla completa
@@ -105,10 +108,13 @@ pub fn run(args: &[String]) -> Option<i32> {
     if let Some(i) = at("--test-restart") {
         return Some(crate::perf::restart(&args[i + 1..]));
     }
+    if let Some(i) = at("--test-tone") {
+        return Some(crate::record::sounds::tone(&args[i + 1..]));
+    }
     if at("--test-mic").is_some() {
         return Some(test_mic());
     }
-    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers") {
+    if let Some(i) = args.iter().position(|a| a == "--test-export" || a == "--test-frame" || a == "--test-strip" || a == "--test-covers" || a == "--test-sounds") {
         return Some(crate::editor::devtools::test_cli(&args[i..]));
     }
     at("--test").map(|i| test_mode(&args[i + 1..]))
