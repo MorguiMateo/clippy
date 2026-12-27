@@ -10,6 +10,7 @@ mod devtools;
 mod editor;
 mod log;
 mod mf;
+mod mp4;
 #[cfg(feature = "devtools")]
 mod perf;
 mod record;

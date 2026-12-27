@@ -16,8 +16,10 @@ mod hook;
 pub use hook::test as test_hook;
 #[cfg(feature = "devtools")]
 pub use cursor::{compile as compile_shader, Code as Shader};
+mod recording;
 mod track;
 mod watch;
 pub mod recorder;
 
 pub use encoder::{Device, CPU_MAX_FPS, CPU_MAX_SHORT};
+pub use recording::{free_space, recover};

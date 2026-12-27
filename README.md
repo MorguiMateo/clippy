@@ -5,6 +5,10 @@ Grabador de repeticiones instantáneas para Windows, ultraliviano: graba siempre
 (DXGI Desktop Duplication → D3D11 NV12 → encoder H.264 o H.265 por hardware de Media Foundation). Si la placa no
 tiene encoder de video, usa el H.264 de Windows por procesador, hasta 1080p a 30 fps.
 
+Con otra tecla (F10) graba de largo, de un toque al siguiente, en un solo MP4. Aprovecha el video que ya se comprime para
+los clips; si se elige otra calidad, la placa comprime un segundo video. El archivo se escribe de a partes: si se corta la
+luz o se cierra Clippy de golpe, lo grabado se recupera al volver a abrirlo.
+
 Descarga y novedades en [clpy.vercel.app](https://clpy.vercel.app). Las versiones se publican en
 los [Releases](https://github.com/MorguiMateo/clippy/releases) de este repo, que es donde las busca
 el actualizador automático.
@@ -38,7 +42,7 @@ Solo con `--features devtools`:
 
 | Argumentos | Qué hace |
 | --- | --- |
-| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo; con `CLIPPY_TEST_FREEZE=<seg>`, el hilo de grabación queda colgado para siempre. |
+| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|grabar\|grabar-propia\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). `grabar` hace además una grabación larga con la calidad de los clips y `grabar-propia` con otra; si se la mata en el medio, la corrida siguiente en esa carpeta recupera el archivo. Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo; con `CLIPPY_TEST_FREEZE=<seg>`, el hilo de grabación queda colgado para siempre. |
 | `--test-fullscreen <ancho>x<alto> <seg> [alttab]` | Un juego de mentira en pantalla completa exclusiva (cambia el modo de video, como una resolución estirada); con `alttab`, sale y vuelve cada 6 s. Corré una copia del exe con otro nombre para que cuente como juego. |
 | `--test-soak <minutos> <carpeta> [escenario\|-] [segundos entre clips]` | Graba un rato largo midiéndose a sí misma y deja un informe de rendimiento y fugas (ver [Medir el rendimiento](#medir-el-rendimiento)). |
 | `--test-bench <carpeta> [segundos] [escenarios]` | Corre la grabadora en varias situaciones, una por una (un video, la placa al 100 %, el procesador al 100 %, fallas de la placa), y las compara en una tabla (ver [Benchmarks](#benchmarks)). |
@@ -147,6 +151,7 @@ La primera compilación tarda un par de minutos.
      - `juegos`: el modo "Solo juegos".
      - `cursor`: el cursor dibujado.
      - `hevc`: H.265.
+     - `grabar` y `grabar-propia`: además, una grabación larga con la calidad de los clips o con otra.
      - `720`, `1080` o `1440`: la resolución del clip.
      - `-`: el de fábrica.
    - **Segundos entre clips**: cada cuánto guarda uno (60 si no se dice).
@@ -259,6 +264,7 @@ src/
   config.rs        config.json (grabación, monitor, audio, atajos globales)
   log.rs           %APPDATA%\Clippy, clippy.log y marcas de tiempo
   mf.rs            Media Foundation y el formato de audio de toda la app (PCM 48 kHz estéreo, AAC)
+  mp4.rs           el formato MP4: leer sus cajas, escribir una grabación de a partes y recuperar una cortada
   clipcache.rs     caché de forma de onda y fotogramas clave por clip (la escribe la grabadora, la lee el editor)
   app/             el proceso como app de Windows
     mode.rs        modos, argumentos, candados, títulos de ventana, mensajes a la bandeja
@@ -272,6 +278,7 @@ src/
     recorder.rs    hilo de grabación: captura -> encoder -> buffer -> guardar
     game.rs        qué es "el juego" (ventana en pantalla completa), para video y audio
     cursor.rs      el cursor del mouse sobre la imagen del escritorio (en la GPU, antes de pasarla a NV12)
+    recording.rs   la grabación larga: el hilo que escribe el archivo, su encoder propio y recuperar las cortadas
     track.rs       la pista de audio de los clips: mezcla los canales y la comprime a AAC (aac.rs) mientras graba
     dma.rs         copia de la imagen por el motor de copia de la placa, para cuando el juego la tiene al 100 %
     watch.rs       vigila al hilo de grabación: si se cuelga, sigue con otro

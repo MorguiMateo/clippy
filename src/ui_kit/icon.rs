@@ -6,11 +6,11 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 #[path = "icon_draw.rs"]
 mod draw;
 
-pub use draw::app_rgba;
+pub use draw::{app_rgba, Light};
 
-/// Ícono de la bandeja (estado grabando/pausado).
-pub fn hicon(size: u32, on: bool) -> HICON {
-    let px = draw::status_rgba(size, on);
+/// Ícono de la bandeja.
+pub fn hicon(size: u32, light: Light) -> HICON {
+    let px = draw::status_rgba(size, light);
     // BGRA premultiplicado para GDI.
     let mut bgra = vec![0u8; px.len()];
     for i in (0..px.len()).step_by(4) {

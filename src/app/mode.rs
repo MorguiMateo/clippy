@@ -141,6 +141,8 @@ pub const WM_UPDATE: u32 = WM_APP + 6;
 /// Pregunta la versión de la grabadora: contesta `update::version_code` (las anteriores a 0.4.8 no lo conocen y
 /// contestan 0).
 pub const WM_VERSION: u32 = WM_APP + 7;
+/// wparam 1 = empezar una grabación larga, 0 = terminarla.
+pub const WM_RECORD: u32 = WM_APP + 8;
 
 /// ¿Está abierta la grabadora? (aunque su ventana todavía no exista).
 pub fn tray_running() -> bool {

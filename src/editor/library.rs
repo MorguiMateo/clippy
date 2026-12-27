@@ -444,8 +444,8 @@ pub fn is_video(p: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// Videos de `dir` que se muestran (el archivo temporal de una exportación en curso, no).
-fn videos_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
+/// Videos de `dir` que se muestran (los que todavía se están escribiendo, no: una exportación o una grabación en curso).
+pub fn videos_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_video(p) && !p.to_string_lossy().contains("clippy-tmp"))
 }
 

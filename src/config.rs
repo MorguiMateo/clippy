@@ -103,6 +103,44 @@ pub const MAX_MBPS: u32 = 150;
 /// Resoluciones del clip que se pueden elegir (lado corto en px; 0 = como el monitor).
 pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
 
+/// Cómo se codifica un video. Los clips y la grabación larga pueden llevar cada uno el suyo.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Video {
+    /// Lado corto en px (720, 1080, 1440); 0 = como el monitor. Nunca agranda la imagen.
+    pub resolution: u32,
+    pub fps: u32,
+    /// Calidad elegida, en los Mbps de H.264 (con H.265 se codifica a menos, ver `Codec::bitrate`).
+    pub bitrate_mbps: u32,
+    pub codec: Codec,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Self { resolution: 0, fps: 60, bitrate_mbps: 30, codec: Codec::H264 }
+    }
+}
+
+impl Video {
+    /// Tamaño del video (pares) para un monitor que se grabaría a `full`, con la resolución elegida.
+    pub fn size(&self, full: (u32, u32)) -> (u32, u32) {
+        match self.resolution {
+            0 => full,
+            r => fit_short(full, r),
+        }
+    }
+
+    fn sanitize(&mut self) {
+        if !matches!(self.fps, 30 | 60 | 120) {
+            self.fps = 60;
+        }
+        self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
+        if !RESOLUTIONS.contains(&self.resolution) {
+            self.resolution = 0;
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -112,12 +150,12 @@ pub struct Config {
     pub hotkey_vk: u32,
     /// MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4
     pub hotkey_mods: u32,
-    pub fps: u32,
-    /// Calidad elegida, en los Mbps de H.264 (con H.265 se codifica a menos, ver `Codec::bitrate`).
-    pub bitrate_mbps: u32,
-    pub codec: Codec,
-    /// Lado corto del video en px (720, 1080, 1440); 0 = como el monitor. Nunca agranda la imagen.
-    pub resolution: u32,
+    /// El video de los clips (en config.json, sin anidar: ver `Video`).
+    #[serde(flatten)]
+    pub video: Video,
+    /// La grabación larga usa la misma calidad que los clips; si no, `rec_video`.
+    pub rec_same: bool,
+    pub rec_video: Video,
     /// Audio del juego (el proceso en pantalla completa que se detecta solo, ver `game`).
     pub game_audio: bool,
     pub game_volume: u32,
@@ -137,7 +175,10 @@ pub struct Config {
     pub sound_on_save: bool,
     /// Notificación de Windows con cada clip guardado (un clic la abre en el editor).
     pub notify_on_save: bool,
-    /// Atajo global para pausar/reanudar la grabación (vk 0 = sin asignar).
+    /// Atajo global para empezar y parar una grabación larga (vk 0 = sin asignar).
+    pub record_vk: u32,
+    pub record_mods: u32,
+    /// Atajo global para pausar/reanudar los clips (vk 0 = sin asignar).
     pub toggle_vk: u32,
     pub toggle_mods: u32,
     /// Atajo global para abrir el editor (vk 0 = sin asignar).
@@ -148,18 +189,22 @@ pub struct Config {
     pub folder_mods: u32,
 }
 
+/// Tecla de fábrica para grabar: F10.
+pub const RECORD_VK: u32 = 0x79;
+
 /// Atajos globales: funcionan en cualquier momento, incluso dentro del juego.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GlobalAction {
     SaveClip,
-    ToggleRecording,
+    Record,
+    ToggleClips,
     OpenEditor,
     OpenFolder,
 }
 
 impl GlobalAction {
-    pub const ALL: [GlobalAction; 4] =
-        [GlobalAction::SaveClip, GlobalAction::ToggleRecording, GlobalAction::OpenEditor, GlobalAction::OpenFolder];
+    pub const ALL: [GlobalAction; 5] =
+        [GlobalAction::SaveClip, GlobalAction::Record, GlobalAction::ToggleClips, GlobalAction::OpenEditor, GlobalAction::OpenFolder];
 
     /// Id para RegisterHotKey / WM_HOTKEY.
     pub fn id(self) -> i32 {
@@ -173,7 +218,8 @@ impl GlobalAction {
     pub fn label(self) -> &'static str {
         match self {
             GlobalAction::SaveClip => "Save clip",
-            GlobalAction::ToggleRecording => "Pause / resume recording",
+            GlobalAction::Record => "Start / stop recording",
+            GlobalAction::ToggleClips => "Pause / resume clips",
             GlobalAction::OpenEditor => "Open the editor",
             GlobalAction::OpenFolder => "Open the clips folder",
         }
@@ -183,7 +229,8 @@ impl GlobalAction {
     pub fn about(self) -> &'static str {
         match self {
             GlobalAction::SaveClip => "Saves the last seconds as a clip. Always has a key.",
-            GlobalAction::ToggleRecording => "Stops recording in the background and starts again. Paused, nothing can be saved.",
+            GlobalAction::Record => "Records everything from one press to the next into a single video. Clips keep working meanwhile.",
+            GlobalAction::ToggleClips => "Stops keeping the last seconds and starts again. Paused, no clips can be saved, but you can still record.",
             GlobalAction::OpenEditor => "Opens the clip editor to trim, join and export your clips.",
             GlobalAction::OpenFolder => "Opens the folder where your clips are saved in File Explorer.",
         }
@@ -198,10 +245,9 @@ impl Default for Config {
             seconds: 30,
             hotkey_vk: 0x78, // F9
             hotkey_mods: 0,
-            fps: 60,
-            bitrate_mbps: 30, // "Media"
-            codec: Codec::H264,
-            resolution: 0,
+            video: Video::default(),
+            rec_same: true,
+            rec_video: Video::default(),
             game_audio: true,
             game_volume: 100,
             desktop_audio: true,
@@ -213,6 +259,8 @@ impl Default for Config {
             cursor: false,
             sound_on_save: true,
             notify_on_save: true,
+            record_vk: RECORD_VK,
+            record_mods: 0,
             toggle_vk: 0,
             toggle_mods: 0,
             editor_vk: 0,
@@ -235,18 +283,19 @@ pub fn fit_short(full: (u32, u32), short: u32) -> (u32, u32) {
 }
 
 impl Config {
-    /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer). El monitor también:
-    /// así el video toma la resolución del monitor elegido.
-    pub fn video_params(&self) -> (bool, u32, u32, u32, Codec, &str) {
-        (self.enabled, self.fps, self.bitrate_mbps, self.resolution, self.codec, &self.monitor)
+    /// Con qué calidad se graba de largo.
+    pub fn recording_video(&self) -> Video {
+        if self.rec_same {
+            self.video
+        } else {
+            self.rec_video
+        }
     }
 
-    /// Tamaño del video (pares) para un monitor que se grabaría a `full`, con la resolución elegida.
-    pub fn video_size(&self, full: (u32, u32)) -> (u32, u32) {
-        match self.resolution {
-            0 => full,
-            r => fit_short(full, r),
-        }
+    /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer): el video que se codifica siempre
+    /// (el de los clips; con los clips en pausa, el de la grabación) y el monitor, para tomar su resolución.
+    pub fn video_params(&self) -> (Video, &str) {
+        (if self.enabled { self.video } else { self.recording_video() }, &self.monitor)
     }
 
     /// El cursor va solo con "Toda la pantalla" ("Solo juegos" graba el juego); con un juego detectado, tampoco
@@ -260,14 +309,9 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        if !matches!(self.fps, 30 | 60 | 120) {
-            self.fps = 60;
-        }
-        self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_MBPS, MAX_MBPS);
+        self.video.sanitize();
+        self.rec_video.sanitize();
         self.seconds = self.seconds.clamp(MIN_SECONDS, self.max_seconds());
-        if !RESOLUTIONS.contains(&self.resolution) {
-            self.resolution = 0;
-        }
         self.game_volume = self.game_volume.min(100);
         self.desktop_volume = self.desktop_volume.min(100);
         self.mic_volume = self.mic_volume.min(200);
@@ -289,13 +333,19 @@ impl Config {
                 *vk = 0;
             }
         }
+        // La tecla de fábrica para grabar puede ser la que ya se eligió para otra cosa: esa se respeta.
+        let record = self.hotkey(GlobalAction::Record);
+        if GlobalAction::ALL.into_iter().any(|a| a != GlobalAction::Record && self.hotkey(a) == record) {
+            self.record_vk = 0;
+        }
     }
 
     /// Tecla (vk, mods) de un atajo global; vk 0 = sin asignar.
     pub fn hotkey(&self, a: GlobalAction) -> (u32, u32) {
         match a {
             GlobalAction::SaveClip => (self.hotkey_vk, self.hotkey_mods),
-            GlobalAction::ToggleRecording => (self.toggle_vk, self.toggle_mods),
+            GlobalAction::Record => (self.record_vk, self.record_mods),
+            GlobalAction::ToggleClips => (self.toggle_vk, self.toggle_mods),
             GlobalAction::OpenEditor => (self.editor_vk, self.editor_mods),
             GlobalAction::OpenFolder => (self.folder_vk, self.folder_mods),
         }
@@ -306,28 +356,34 @@ impl Config {
     /// (solo con mucho movimiento), así que se cuenta una décima parte: da un número realista, no el máximo.
     pub fn typical_ram_mb(&self) -> u32 {
         let audio = self.audio_on() as u32 * self.seconds * crate::mf::AAC_BYTES_PER_SECOND / 1_000_000;
-        let video = self.codec.bitrate(self.bitrate_mbps) / 1_000_000 * self.seconds / 80;
+        let video = self.video.codec.bitrate(self.video.bitrate_mbps) / 1_000_000 * self.seconds / 80;
         (40 + audio + video).div_ceil(10) * 10
     }
 
-    /// Duración máxima del clip en esta PC con la calidad elegida (múltiplo de 5 s): aunque el video
-    /// llegue al bitrate completo (todo en movimiento), el buffer no pasa de un cuarto de la RAM. Se cuenta como
-    /// H.264 aunque se elija H.265: si la placa no lo tiene, se graba en H.264.
+    /// Duración máxima del clip en esta PC con la calidad elegida.
     pub fn max_seconds(&self) -> u32 {
-        // El audio va en el buffer ya comprimido, en una sola pista (los canales se mezclan mientras se graba).
-        let per_sec = self.bitrate_mbps as u64 * 125_000 + crate::mf::AAC_BYTES_PER_SECOND as u64;
-        let secs = (total_ram() / RAM_SHARE / per_sec).min(MAX_SECONDS as u64) as u32;
-        (secs / 5 * 5).max(MIN_SECONDS)
+        max_seconds(self.video.bitrate_mbps)
     }
 
     pub fn hotkey_mut(&mut self, a: GlobalAction) -> (&mut u32, &mut u32) {
         match a {
             GlobalAction::SaveClip => (&mut self.hotkey_vk, &mut self.hotkey_mods),
-            GlobalAction::ToggleRecording => (&mut self.toggle_vk, &mut self.toggle_mods),
+            GlobalAction::Record => (&mut self.record_vk, &mut self.record_mods),
+            GlobalAction::ToggleClips => (&mut self.toggle_vk, &mut self.toggle_mods),
             GlobalAction::OpenEditor => (&mut self.editor_vk, &mut self.editor_mods),
             GlobalAction::OpenFolder => (&mut self.folder_vk, &mut self.folder_mods),
         }
     }
+}
+
+/// Duración máxima del clip en esta PC con esa calidad (múltiplo de 5 s): aunque el video llegue al bitrate completo (todo en
+/// movimiento), el buffer no pasa de un cuarto de la RAM. Se cuenta como H.264 aunque se elija H.265: si la placa no lo tiene,
+/// se graba en H.264.
+pub fn max_seconds(bitrate_mbps: u32) -> u32 {
+    // El audio va en el buffer ya comprimido, en una sola pista (los canales se mezclan mientras se graba).
+    let per_sec = bitrate_mbps as u64 * 125_000 + crate::mf::AAC_BYTES_PER_SECOND as u64;
+    let secs = (total_ram() / RAM_SHARE / per_sec).min(MAX_SECONDS as u64) as u32;
+    (secs / 5 * 5).max(MIN_SECONDS)
 }
 
 /// RAM física total (bytes). Si Windows no contesta, se asume una PC de 8 GB.

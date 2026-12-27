@@ -662,7 +662,7 @@ pub fn soak(args: &[String]) -> i32 {
     SAVES.lock().unwrap().clear();
     let start = Instant::now();
     let start_hns = now_100ns();
-    let rec = Recorder::start(cfg.clone(), notify);
+    let rec = Recorder::start(cfg.clone(), crate::devtools::records(scenario), notify);
     let Ok(file) = std::fs::File::create(dir.join("perf.jsonl")) else {
         println!("ERROR no se pudo escribir en {}", dir.display());
         return 1;
@@ -698,6 +698,10 @@ pub fn soak(args: &[String]) -> i32 {
                     asked.pop_front();
                     failed.push(format!("{t:.0} s: {m}"));
                 }
+                Event::RecordStarted => log.push(format!("{t:.0} s: empezó la grabación larga")),
+                Event::Recorded { path, stopped: None } => log.push(format!("{t:.0} s: grabación guardada en {}", path.display())),
+                Event::Recorded { stopped: Some(m), .. } | Event::RecordFailed(m) | Event::RecordNote(m) => failed.push(format!("{t:.0} s: grabación: {m}")),
+                Event::Recovered(_) => {}
                 Event::Error(m) => failed.push(format!("{t:.0} s: error de grabación: {m}")),
             }
         }
@@ -800,7 +804,7 @@ fn session_once(cfg: &crate::config::Config, secs: u64) -> bool {
     let notify: Notify = Arc::new(move |e| {
         let _ = tx.send(e);
     });
-    let rec = Recorder::start(cfg.clone(), notify);
+    let rec = Recorder::start(cfg.clone(), false, notify);
     std::thread::sleep(Duration::from_secs(secs));
     rec.save();
     let saved = (0..10).any(|_| matches!(rx.recv_timeout(Duration::from_secs(1)), Ok(Event::Saved(_))));

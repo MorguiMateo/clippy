@@ -21,6 +21,9 @@ pub struct Status {
     /// Por qué los clips no tienen el juego (Windows no le pasa sus imágenes a Clippy; se reintenta solo).
     #[serde(default)]
     pub hidden: Option<String>,
+    /// Desde cuándo está grabando de largo (segundos desde 1970).
+    #[serde(default)]
+    pub recording: Option<u64>,
 }
 
 fn file() -> PathBuf {

@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,13 +19,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::autostart;
 use super::keys::hotkey_name;
 use super::status::{self, Status};
-use super::mode::{tray_running, Mode, Window, TRAY_CLASS, TRAY_MUTEX, WM_HOTKEY_SUSPEND, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
+use super::mode::{tray_running, Mode, Window, TRAY_CLASS, TRAY_MUTEX, WM_HOTKEY_SUSPEND, WM_RECORD, WM_REC_EVENT, WM_RELOAD, WM_TRAY, WM_UPDATE, WM_VERSION};
 use super::update;
-use crate::config::{self, Config, GlobalAction};
+use crate::config::{self, Config, GlobalAction, Video};
 use crate::log::log;
+use crate::record::recover;
 use crate::record::recorder::{Event, Notify, Recorder};
-use crate::ui_kit::{icon, sound, theme::fmt_secs, window::open_folder};
-
+use crate::ui_kit::icon::{self, Light};
+use crate::ui_kit::{sound, theme::fmt_secs, window::open_folder};
 
 const ID_TOGGLE: usize = 10;
 const ID_SAVE: usize = 11;
@@ -33,6 +35,7 @@ const ID_FOLDER: usize = 13;
 const ID_EXIT: usize = 14;
 const ID_EDITOR: usize = 15;
 const ID_MIC: usize = 16;
+const ID_RECORD: usize = 17;
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 
 static EVENTS: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
@@ -46,8 +49,12 @@ struct App {
     hwnd: HWND,
     cfg: Config,
     rec: Option<Recorder>,
-    icon_on: HICON,
-    icon_off: HICON,
+    /// El video y el monitor con que empezó `rec` (`Config::video_params`).
+    started: (Video, String),
+    /// Se pidió una grabación larga.
+    recording: bool,
+    /// Uno por cada `Light`, en su orden.
+    icons: [HICON; 3],
     /// Con qué graba, qué juego y por qué no puede (lo muestra también la ventana principal).
     status: Status,
     /// Clip de la última notificación: un clic en ella lo abre en el editor (None: las otras abren Clippy).
@@ -105,10 +112,11 @@ pub fn run(background: bool) {
         let size = GetSystemMetrics(SM_CXSMICON).max(16) as u32;
         let app = App {
             hwnd,
-            cfg: Config { enabled: false, ..cfg.clone() },
+            cfg: cfg.clone(),
             rec: None,
-            icon_on: icon::hicon(size, true),
-            icon_off: icon::hicon(size, false),
+            started: Default::default(),
+            recording: false,
+            icons: [Light::Off, Light::On, Light::Recording].map(|l| icon::hicon(size, l)),
             status: Status::default(),
             balloon_clip: None,
         };
@@ -117,12 +125,17 @@ pub fn run(background: bool) {
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| a.apply(cfg.clone(), true));
         log("Clippy iniciado");
+        // Las grabaciones que quedaron sin cerrar se arreglan aparte: pueden ser archivos grandes.
+        {
+            let (notify, dir) = (notifier(hwnd), cfg.output_dir.clone());
+            std::thread::spawn(move || recover(&dir).into_iter().for_each(|p| notify(Event::Recovered(p))));
+        }
         if first_run {
             let key = hotkey_name(cfg.hotkey_vk, cfg.hotkey_mods);
             with_app(|a| {
                 let secs = fmt_secs(cfg.seconds);
                 a.balloon(
-                    "Clippy is recording",
+                    "Clippy is ready",
                     &format!("Press {key} to save the last {secs}. Clippy stays here, in the tray."),
                     false,
                 )
@@ -165,20 +178,10 @@ fn notifier(hwnd: HWND) -> Notify {
 
 impl App {
     fn apply(&mut self, new: Config, startup: bool) {
-        let restart = new.video_params() != self.cfg.video_params();
         let keys = |c: &Config| (GlobalAction::ALL.map(|a| c.hotkey(a)), c.enabled);
         let hotkey_changed = keys(&new) != keys(&self.cfg);
         self.cfg = new;
-        if restart || (self.cfg.enabled && self.rec.is_none()) {
-            self.rec = None; // detiene la grabadora anterior
-            self.set_status(Status::default());
-            if self.cfg.enabled {
-                self.rec = Some(Recorder::start(self.cfg.clone(), notifier(self.hwnd)));
-            }
-        } else if let Some(r) = &self.rec {
-            // Duración, audio, carpeta: se aplican sin perder lo ya grabado.
-            r.update(self.cfg.clone());
-        }
+        self.sync_recorder();
         if hotkey_changed || startup {
             let failed = self.register_hotkeys();
             if !failed.is_empty() {
@@ -190,6 +193,43 @@ impl App {
                 );
             }
         }
+        self.tray(NIM_MODIFY);
+    }
+
+    /// Deja la grabadora andando con los ajustes de ahora, o cerrada si no hay nada que grabar.
+    fn sync_recorder(&mut self) {
+        let needed = self.cfg.enabled || self.recording;
+        let (video, monitor) = self.cfg.video_params();
+        // Con otro video hay que empezar de nuevo. Eso cortaría una grabación larga: se espera a que termine.
+        let stale = !self.recording && (self.started.0 != video || self.started.1 != monitor);
+        if let Some(r) = self.rec.as_ref().filter(|_| needed && !stale) {
+            // Duración, audio, carpeta: se aplican sin perder lo ya grabado.
+            r.update(self.cfg.clone());
+            return;
+        }
+        let started = (video, monitor.to_string());
+        self.rec = None; // detiene la grabadora anterior
+        self.set_status(Status { recording: self.status.recording, ..Status::default() });
+        if needed {
+            self.started = started;
+            self.rec = Some(Recorder::start(self.cfg.clone(), self.recording, notifier(self.hwnd)));
+        }
+    }
+
+    /// Empieza o termina una grabación larga.
+    fn record(&mut self, on: bool) {
+        if on == self.recording {
+            return;
+        }
+        log(if on { "se pidió empezar a grabar" } else { "se pidió terminar la grabación" });
+        self.recording = on;
+        if let Some(r) = &self.rec {
+            r.record(on);
+        }
+        if !on {
+            self.set_status(Status { recording: None, ..self.status.clone() });
+        }
+        self.sync_recorder();
         self.tray(NIM_MODIFY);
     }
 
@@ -228,18 +268,34 @@ impl App {
         if let Some(e) = &self.status.error {
             return format!("Clippy · error: {e}");
         }
+        let mut t = String::from("Clippy");
+        if self.status.recording.is_some() {
+            t.push_str(" · recording");
+        }
         if self.cfg.enabled {
             let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
-            let mut t = format!("Clippy · recording · {key} saves {secs}");
-            if let Some(g) = &self.status.game {
-                t.push_str(&format!(" · game: {g}"));
-            }
-            if self.status.hidden.is_some() {
-                t.push_str(" · can't see the game");
-            }
-            t
+            t.push_str(&format!(" · {key} saves the last {secs}"));
         } else {
-            "Clippy · paused".into()
+            t.push_str(" · clips paused");
+        }
+        if let Some(g) = &self.status.game {
+            t.push_str(&format!(" · game: {g}"));
+        }
+        if self.status.hidden.is_some() {
+            t.push_str(" · can't see the game");
+        }
+        t
+    }
+
+    fn light(&self) -> Light {
+        if self.status.error.is_some() {
+            Light::Off
+        } else if self.status.recording.is_some() {
+            Light::Recording
+        } else if self.cfg.enabled {
+            Light::On
+        } else {
+            Light::Off
         }
     }
 
@@ -256,7 +312,7 @@ impl App {
         let mut n = self.nid();
         n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         n.uCallbackMessage = WM_TRAY;
-        n.hIcon = if self.cfg.enabled && self.status.error.is_none() { self.icon_on } else { self.icon_off };
+        n.hIcon = self.icons[self.light() as usize];
         set_wstr(&mut n.szTip, &self.tip());
         unsafe {
             let _ = Shell_NotifyIconW(op, &n);
@@ -294,6 +350,14 @@ impl App {
             None => self.notify("Clip saved", &format!("{what}. Click to open it in the editor."), NIIF_INFO | NIIF_NOSOUND),
         }
         self.balloon_clip = Some(clip);
+    }
+
+    /// Avisa que quedó guardada la grabación `file`. El sonido de Clippy ya sonó.
+    fn recorded(&mut self, file: std::path::PathBuf) {
+        if self.cfg.notify_on_save {
+            self.notify("Recording saved", &format!("{}. Click to open it in the editor.", stem(&file)), NIIF_INFO | NIIF_NOSOUND);
+            self.balloon_clip = Some(file);
+        }
     }
 
     fn save_clip(&self) {
@@ -340,6 +404,34 @@ impl App {
             // El sonido lo reproduce la grabadora al instante; acá, la notificación.
             Event::Saved(p) => self.saved(p),
             Event::SaveFailed(e) => self.balloon("Couldn't save the clip", &e, true),
+            Event::RecordStarted => {
+                // Si la grabadora tuvo que empezar de nuevo, es la misma grabación.
+                if self.recording && self.status.recording.is_none() {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                    self.set_status(Status { recording: Some(now), ..self.status.clone() });
+                    self.tray(NIM_MODIFY);
+                }
+            }
+            Event::Recorded { path, stopped: Some(why) } => {
+                self.record(false);
+                self.balloon("The recording stopped", &format!("{why} What was recorded is saved."), true);
+                self.balloon_clip = Some(path);
+            }
+            Event::Recorded { path, stopped: None } => {
+                // Si se sigue grabando es solo una parte (cambió la pantalla del juego, se perdió la placa): no se avisa.
+                if !self.recording {
+                    self.recorded(path);
+                }
+            }
+            Event::RecordFailed(e) => {
+                self.record(false);
+                self.balloon("Couldn't record", &e, true);
+            }
+            Event::RecordNote(m) => self.balloon("Recording", &m, true),
+            Event::Recovered(p) => {
+                self.balloon("Recording recovered", &format!("Clippy closed before finishing {}. Everything up to then is saved. Click to open it.", stem(&p)), false);
+                self.balloon_clip = Some(p);
+            }
             Event::Error(e) => {
                 // El globo sale al pasar de grabar a error, no si cambia el motivo mientras se reintenta.
                 let new = self.status.error.is_none();
@@ -369,6 +461,11 @@ impl App {
     }
 }
 
+/// Nombre de un archivo, sin la extensión.
+fn stem(p: &std::path::Path) -> String {
+    p.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 fn set_wstr(dst: &mut [u16], s: &str) {
     let v: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
     dst[..v.len()].copy_from_slice(&v);
@@ -384,7 +481,13 @@ fn open_editor() {
 }
 
 fn show_menu(hwnd: HWND) {
-    let Some((enabled, key)) = with_app(|a| (a.cfg.enabled, hotkey_name(a.cfg.hotkey_vk, a.cfg.hotkey_mods))) else {
+    let Some((enabled, key, recording, record_key)) = with_app(|a| {
+        let name = |g: GlobalAction| match a.cfg.hotkey(g) {
+            (0, _) => String::new(),
+            (vk, mods) => hotkey_name(vk, mods),
+        };
+        (a.cfg.enabled, name(GlobalAction::SaveClip), a.recording, name(GlobalAction::Record))
+    }) else {
         return;
     };
     unsafe {
@@ -396,10 +499,12 @@ fn show_menu(hwnd: HWND) {
         let save_label = HSTRING::from(format!("Save clip now\t{key}"));
         let save_flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
         let _ = AppendMenuW(menu, save_flags, ID_SAVE, &save_label);
+        let record = if recording { "Stop recording" } else { "Start recording" };
+        let _ = AppendMenuW(menu, MF_STRING, ID_RECORD, &item(&format!("{record}\t{record_key}")));
         let _ = AppendMenuW(menu, MF_STRING, ID_FOLDER, &item("Open clips folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let check = if enabled { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, &item("Recording"));
+        let _ = AppendMenuW(menu, MF_STRING | check, ID_TOGGLE, &item("Clips"));
         let mic = with_app(|a| a.cfg.mic_audio).unwrap_or(false);
         let _ = AppendMenuW(menu, MF_STRING | if mic { MF_CHECKED } else { MF_UNCHECKED }, ID_MIC, &item("Microphone"));
         let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &item("Open Clippy"));
@@ -423,6 +528,9 @@ fn run_command(id: usize) {
         }
         ID_SAVE => {
             with_app(|a| a.save_clip());
+        }
+        ID_RECORD => {
+            with_app(|a| a.record(!a.recording));
         }
         ID_SETTINGS => open_settings(),
         ID_EDITOR => open_editor(),
@@ -472,7 +580,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         log("guardar: se descarta el atajo, la bandeja estaba ocupada con otra cosa");
                     }
                 }
-                Some(GlobalAction::ToggleRecording) => {
+                Some(GlobalAction::Record) => {
+                    with_app(|a| a.record(!a.recording));
+                }
+                Some(GlobalAction::ToggleClips) => {
                     // Desde el juego no se ve la bandeja: avisar con un sonido.
                     with_app(|a| {
                         a.toggle();
@@ -505,6 +616,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_RELOAD => {
             let cfg = config::load();
             with_app(|a| a.apply(cfg, false));
+            LRESULT(0)
+        }
+        WM_RECORD => {
+            with_app(|a| a.record(wp.0 == 1));
             LRESULT(0)
         }
         WM_HOTKEY_SUSPEND => {

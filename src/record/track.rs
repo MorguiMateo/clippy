@@ -108,6 +108,11 @@ impl Track {
         self.pos
     }
 
+    /// Los paquetes que empiezan desde `t` (100 ns).
+    pub fn since(&self, t: i64) -> impl Iterator<Item = &Packet> {
+        self.packets.range(self.packets.partition_point(|p| p.pts < t)..)
+    }
+
     /// Mezcla y comprime hasta el frame `to`, en tramos de un paquete AAC. `masks`: dónde sonó el aviso de guardado
     /// (100 ns, en orden).
     pub fn advance(&mut self, to: i64, inputs: &[Option<Input>], masks: &[(i64, i64)]) -> Result<()> {
