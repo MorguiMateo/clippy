@@ -41,6 +41,12 @@ fn slider_width(ui: &mut egui::Ui, value_w: f32) {
 impl SettingsApp {
     /// Barra lateral: logo y versión, estado de la grabación, secciones y acceso al editor.
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
+        // El pie queda fijo; con la ventana baja, lo de arriba se desplaza en vez de quedar tapado.
+        egui::TopBottomPanel::bottom("nav_foot").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| self.nav_foot(ui));
+        egui::ScrollArea::vertical().show(ui, |ui| self.nav_top(ui));
+    }
+
+    fn nav_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             app_mark(ui, 30.0);
             ui.label(RichText::new("Clippy").family(bold()).size(20.0).color(TEXT));
@@ -122,7 +128,10 @@ impl SettingsApp {
                 }
             }
         }
+    }
 
+    /// Lo de abajo, armado de abajo hacia arriba.
+    fn nav_foot(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if wide_button(ui, "Quit Clippy", Kind::Danger, 36.0).on_hover_text("Stops recording and closes everything").clicked() {
                 self.confirm_quit = true;
