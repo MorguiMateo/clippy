@@ -1,8 +1,8 @@
 //! La grabación larga: todo lo que pasa entre que se pide empezar y parar, en un solo archivo.
 //!
-//! Se escribe con los mismos paquetes que van al buffer de los clips: grabar no comprime nada de nuevo. Solo si la calidad elegida
-//! es otra se abre un segundo encoder en la placa (`Own`). El archivo lo escribe otro hilo, así un disco lento no frena la
-//! captura, y va de a partes (ver `mp4`): si se corta la luz o se cae Clippy, `recover` lo cierra la próxima vez.
+//! Se escribe con los mismos paquetes que van al buffer de los clips: grabar no comprime nada de nuevo. El archivo lo escribe
+//! otro hilo, así un disco lento no frena la captura, y va de a partes (ver `mp4`): si se corta la luz o se cae Clippy, `recover`
+//! lo cierra la próxima vez.
 
 use std::io::ErrorKind;
 use std::os::windows::fs::OpenOptionsExt;
@@ -17,12 +17,9 @@ use anyhow::Result;
 use windows::core::HSTRING;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
-use super::capture::Capture;
-use super::convert::Converter;
 use super::encoder::{Encoder, Packet};
-use super::recorder::{align16, feed, Event, Notify, GPU_POOL};
+use super::recorder::{Event, Notify};
 use super::track::{self, Track};
-use crate::config::Video;
 use crate::editor::library::next_stem;
 use crate::log::log;
 use crate::mf::Mf;
@@ -116,7 +113,7 @@ impl Recording {
     }
 
     /// Corta el archivo acá; lo que sigue va en otro.
-    pub fn split(&mut self) {
+    fn split(&mut self) {
         if let Some(f) = &self.file {
             self.from = f.last + 1;
         }
@@ -333,67 +330,4 @@ pub fn recover(root: &Path) -> Vec<PathBuf> {
         }
     }
     done
-}
-
-/// El encoder propio de la grabación, cuando su calidad no es la de los clips. Usa la misma captura, siempre en la placa.
-pub struct Own {
-    pub enc: Encoder,
-    pub out: Vec<Packet>,
-    pub next_frame: i64,
-    conv: Option<Converter>,
-    frame_dur: i64,
-}
-
-impl Own {
-    /// None si la placa no puede con otro encoder. `align`: a un tamaño múltiplo de 16.
-    pub fn new(cap: &Capture, video: Video, align: bool) -> Option<Self> {
-        let mut size = video.size((cap.width, cap.height));
-        if align {
-            size = align16(size);
-        }
-        let enc = Encoder::gpu(&cap.device, cap.luid, size.0, size.1, video)?;
-        log(&format!("grabación con su propia calidad: {}x{} @ {} fps, {} {} Mbps, {}", size.0, size.1, enc.fps, enc.codec.label(), video.bitrate_mbps, enc.name));
-        let frame_dur = 10_000_000 / enc.fps as i64;
-        Some(Self { enc, out: Vec::new(), next_frame: 0, conv: None, frame_dur })
-    }
-
-    /// Una vuelta: junta en `out` lo que salió del encoder y, si toca un cuadro, manda la imagen de ahora. `cursor`: si va el
-    /// cursor (None: no hay nada para mostrar, va en negro).
-    pub fn turn(&mut self, cap: &mut Capture, now: i64, cursor: Option<bool>) -> Result<()> {
-        self.catch_up(cap)?;
-        let Some(frame) = &cap.latest else { return Ok(()) };
-        if !self.conv.as_ref().is_some_and(|c| c.is_for(frame)) {
-            let e = &self.enc;
-            self.conv = Some(cap.check(Converter::new(&cap.device, &cap.context, frame, e.width, e.height, e.fps, GPU_POOL))?);
-        }
-        if now < self.next_frame {
-            return Ok(());
-        }
-        let pts = now / self.frame_dur * self.frame_dur;
-        self.next_frame = pts + self.frame_dur;
-        if let Some(show) = cursor {
-            cap.draw_cursor(show);
-        }
-        let (Some(c), Some(frame)) = (&mut self.conv, &cap.latest) else { return Ok(()) };
-        cap.check(match cursor {
-            Some(_) => c.convert(frame, pts, cap.version),
-            None => c.black(pts),
-        })
-    }
-
-    /// Junta lo que salió del encoder y le pasa lo que ya está convertido.
-    pub fn catch_up(&mut self, cap: &Capture) -> Result<()> {
-        cap.check(self.enc.poll(&mut self.out))?;
-        let Some(c) = &mut self.conv else { return Ok(()) };
-        if let Some(p) = self.out.last() {
-            c.encoded(p.pts);
-        }
-        feed(cap, c, &mut self.enc, self.frame_dur, #[cfg(feature = "devtools")] None)?;
-        Ok(())
-    }
-
-    /// Hay más de un cuadro esperando.
-    pub fn behind(&self) -> bool {
-        self.conv.as_ref().is_some_and(|c| c.queued() > 1)
-    }
 }

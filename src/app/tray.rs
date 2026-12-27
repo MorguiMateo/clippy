@@ -49,7 +49,7 @@ struct App {
     hwnd: HWND,
     cfg: Config,
     rec: Option<Recorder>,
-    /// El video y el monitor con que empezó `rec` (`Config::video_params`).
+    /// El video y el monitor con que empezó `rec`: si cambian, hay que empezar de nuevo.
     started: (Video, String),
     /// Se pidió una grabación larga.
     recording: bool,
@@ -199,19 +199,19 @@ impl App {
     /// Deja la grabadora andando con los ajustes de ahora, o cerrada si no hay nada que grabar.
     fn sync_recorder(&mut self) {
         let needed = self.cfg.enabled || self.recording;
-        let (video, monitor) = self.cfg.video_params();
-        // Con otro video hay que empezar de nuevo. Eso cortaría una grabación larga: se espera a que termine.
-        let stale = !self.recording && (self.started.0 != video || self.started.1 != monitor);
+        let wanted = (self.cfg.video, self.cfg.monitor.clone());
+        // Con otra calidad (o para tomar la resolución de otro monitor) hay que empezar de nuevo. Eso cortaría una grabación
+        // larga: se espera a que termine.
+        let stale = !self.recording && self.started != wanted;
         if let Some(r) = self.rec.as_ref().filter(|_| needed && !stale) {
             // Duración, audio, carpeta: se aplican sin perder lo ya grabado.
             r.update(self.cfg.clone());
             return;
         }
-        let started = (video, monitor.to_string());
         self.rec = None; // detiene la grabadora anterior
         self.set_status(Status { recording: self.status.recording, ..Status::default() });
         if needed {
-            self.started = started;
+            self.started = wanted;
             self.rec = Some(Recorder::start(self.cfg.clone(), self.recording, notifier(self.hwnd)));
         }
     }

@@ -120,13 +120,32 @@ enum Path {
 }
 
 impl Encoder {
-    /// Usa el encoder de la placa que captura (ver `gpu`); si no hay o no arranca, el H.264 de Windows por procesador.
+    /// Usa el encoder de la placa que captura para el formato pedido (si no lo tiene, el H.264); si no hay o no arranca, el
+    /// H.264 de Windows por procesador.
     pub fn new(device: &ID3D11Device, luid: LUID, w: u32, h: u32, video: Video) -> Result<Self> {
-        if let Some(e) = Self::gpu(device, luid, w, h, video) {
-            return Ok(e);
-        }
-        log("sin encoder de video en la placa: se codifica con el procesador");
         unsafe {
+            let codecs = if video.codec == Codec::Hevc { &[Codec::Hevc, Codec::H264][..] } else { &[Codec::H264] };
+            for &c in codecs {
+                // Si ni se pueden buscar (máquinas virtuales, el adaptador básico de Windows), también va el procesador.
+                let gpu_encoders = gpu_encoders(luid, c).unwrap_or_else(|e| {
+                    log(&format!("no se pudieron buscar encoders {} en la placa: {e}", c.label()));
+                    Vec::new()
+                });
+                for (act, name, vendor) in gpu_encoders {
+                    let gpu = act.ActivateObject::<IMFTransform>().map_err(Into::into).and_then(|mft| {
+                        let path = gpu_path(&mft, device, &name, vendor)?;
+                        Self::open(mft, path, name.clone(), c, w, h, video.fps, c.bitrate(video.bitrate_mbps))
+                    });
+                    match gpu {
+                        Ok(e) => return Ok(e),
+                        Err(e) => log(&format!("no se pudo usar {name}: {e}")),
+                    }
+                }
+                if c == Codec::Hevc {
+                    log("sin encoder H.265 en la placa: se graba en H.264");
+                }
+            }
+            log("sin encoder de video en la placa: se codifica con el procesador");
             let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264EncoderMFT, None, CLSCTX_INPROC_SERVER).map_err(|e| {
                 log(&format!("no está el encoder H.264 de Windows: {e}"));
                 anyhow!("Windows has no H.264 video encoder. If this is an N edition of Windows, install the “Media Feature Pack” from Settings > Apps > Optional features.")
@@ -136,34 +155,6 @@ impl Encoder {
             let bitrate = Codec::H264.bitrate(video.bitrate_mbps);
             Self::open(mft, path, "H.264 de Windows (procesador)".into(), Codec::H264, w, h, video.fps.min(CPU_MAX_FPS), bitrate)
         }
-    }
-
-    /// El encoder de la placa que captura para el formato pedido o, si no lo tiene, el H.264. None si no hay o no arranca.
-    pub fn gpu(device: &ID3D11Device, luid: LUID, w: u32, h: u32, video: Video) -> Option<Self> {
-        let codecs = if video.codec == Codec::Hevc { &[Codec::Hevc, Codec::H264][..] } else { &[Codec::H264] };
-        for &c in codecs {
-            // Si ni se pueden buscar (máquinas virtuales, el adaptador básico de Windows), también va el procesador.
-            let gpu_encoders = unsafe { gpu_encoders(luid, c) }.unwrap_or_else(|e| {
-                log(&format!("no se pudieron buscar encoders {} en la placa: {e}", c.label()));
-                Vec::new()
-            });
-            for (act, name, vendor) in gpu_encoders {
-                let gpu = unsafe {
-                    act.ActivateObject::<IMFTransform>().map_err(Into::into).and_then(|mft| {
-                        let path = gpu_path(&mft, device, &name, vendor)?;
-                        Self::open(mft, path, name.clone(), c, w, h, video.fps, c.bitrate(video.bitrate_mbps))
-                    })
-                };
-                match gpu {
-                    Ok(e) => return Some(e),
-                    Err(e) => log(&format!("no se pudo usar {name}: {e}")),
-                }
-            }
-            if c == Codec::Hevc {
-                log("sin encoder H.265 en la placa: se graba en H.264");
-            }
-        }
-        None
     }
 
     #[allow(clippy::too_many_arguments)]

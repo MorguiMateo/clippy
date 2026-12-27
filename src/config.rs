@@ -103,7 +103,7 @@ pub const MAX_MBPS: u32 = 150;
 /// Resoluciones del clip que se pueden elegir (lado corto en px; 0 = como el monitor).
 pub const RESOLUTIONS: [u32; 4] = [0, 1440, 1080, 720];
 
-/// Cómo se codifica un video. Los clips y la grabación larga pueden llevar cada uno el suyo.
+/// Cómo se codifica el video: el mismo para los clips y para la grabación larga.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Video {
@@ -150,12 +150,9 @@ pub struct Config {
     pub hotkey_vk: u32,
     /// MOD_ALT = 1, MOD_CONTROL = 2, MOD_SHIFT = 4
     pub hotkey_mods: u32,
-    /// El video de los clips (en config.json, sin anidar: ver `Video`).
+    /// En config.json va sin anidar.
     #[serde(flatten)]
     pub video: Video,
-    /// La grabación larga usa la misma calidad que los clips; si no, `rec_video`.
-    pub rec_same: bool,
-    pub rec_video: Video,
     /// Audio del juego (el proceso en pantalla completa que se detecta solo, ver `game`).
     pub game_audio: bool,
     pub game_volume: u32,
@@ -189,8 +186,8 @@ pub struct Config {
     pub folder_mods: u32,
 }
 
-/// Tecla de fábrica para grabar: F10.
-pub const RECORD_VK: u32 = 0x79;
+/// Tecla de fábrica para grabar: F11.
+pub const RECORD_VK: u32 = 0x7A;
 
 /// Atajos globales: funcionan en cualquier momento, incluso dentro del juego.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,8 +243,6 @@ impl Default for Config {
             hotkey_vk: 0x78, // F9
             hotkey_mods: 0,
             video: Video::default(),
-            rec_same: true,
-            rec_video: Video::default(),
             game_audio: true,
             game_volume: 100,
             desktop_audio: true,
@@ -283,21 +278,6 @@ pub fn fit_short(full: (u32, u32), short: u32) -> (u32, u32) {
 }
 
 impl Config {
-    /// Con qué calidad se graba de largo.
-    pub fn recording_video(&self) -> Video {
-        if self.rec_same {
-            self.video
-        } else {
-            self.rec_video
-        }
-    }
-
-    /// Valores que obligan a reiniciar la captura de video si cambian (se pierde el buffer): el video que se codifica siempre
-    /// (el de los clips; con los clips en pausa, el de la grabación) y el monitor, para tomar su resolución.
-    pub fn video_params(&self) -> (Video, &str) {
-        (if self.enabled { self.video } else { self.recording_video() }, &self.monitor)
-    }
-
     /// El cursor va solo con "Toda la pantalla" ("Solo juegos" graba el juego); con un juego detectado, tampoco
     /// (lo decide la grabadora).
     pub fn cursor_on(&self) -> bool {
@@ -310,7 +290,6 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         self.video.sanitize();
-        self.rec_video.sanitize();
         self.seconds = self.seconds.clamp(MIN_SECONDS, self.max_seconds());
         self.game_volume = self.game_volume.min(100);
         self.desktop_volume = self.desktop_volume.min(100);

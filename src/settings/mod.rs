@@ -81,8 +81,8 @@ struct SettingsApp {
     confirm_quit: bool,
     /// Se eligió "Personalizada" en la calidad (aunque el valor coincida con uno de los fijos).
     custom_quality: bool,
-    /// Lo mismo para la calidad de la grabación.
-    rec_custom_quality: bool,
+    /// Se cambió la calidad desde que se entró a la página. Lleva la grabación larga que estaba en curso (`Status::recording`).
+    quality_changed: Option<Option<u64>>,
     /// Lugar libre en el disco de los clips (bytes).
     free: Option<u64>,
 }
@@ -130,7 +130,7 @@ impl SettingsApp {
             page: Page::Home,
             confirm_quit: false,
             custom_quality: false,
-            rec_custom_quality: false,
+            quality_changed: None,
             free: None,
         };
         s.poll_outside();

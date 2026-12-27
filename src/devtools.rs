@@ -1,8 +1,7 @@
 //! Modos de prueba sin ventana (solo con `--features devtools`; no van en el exe publicado).
 //!
-//! - `--test <segundos> <carpeta> [game|desktop|mic|juegos|cursor|resolución|grabar|grabar-propia]`: graba, guarda un clip y
-//!   sale. Con `grabar` hace además una grabación larga (`grabar-propia`, con otra calidad que los clips); si la corrida
-//!   anterior en esa carpeta se cortó en el medio, primero la recupera. Con
+//! - `--test <segundos> <carpeta> [game|desktop|mic|juegos|cursor|resolución|grabar]`: graba, guarda un clip y sale. Con
+//!   `grabar` hace además una grabación larga; si la corrida anterior en esa carpeta se cortó en el medio, primero la recupera. Con
 //!   `CLIPPY_TEST_ALIGN16=1`, el encoder falla con tamaños que no son múltiplo de 16 (`--test 8 <carpeta> 766`).
 //!   Con `CLIPPY_TEST_LOST=<segundos>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver.
 //!   Con `CLIPPY_TEST_STALL=<segundos>`, pasado ese tiempo la captura se traba (la duplicación se pierde apenas se abre).
@@ -165,7 +164,7 @@ fn set_mode(size: Option<(u32, u32)>) -> windows::Win32::Graphics::Gdi::DISP_CHA
 }
 
 /// La configuración de una prueba de grabación: la de `config.json`, guardando en `dir`, sin el sonido de guardado y con
-/// lo que cambie `scenario` (game|desktop|mic|juegos|cursor|hevc|grabar|grabar-propia o una resolución).
+/// lo que cambie `scenario` (game|desktop|mic|juegos|cursor|hevc|grabar o una resolución).
 pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::config::Config {
     let mut cfg = crate::config::load();
     cfg.output_dir = dir;
@@ -177,8 +176,6 @@ pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::co
         Some("juegos") => cfg.capture_mode = crate::config::CaptureMode::GamesOnly,
         Some("cursor") => cfg.cursor = true,
         Some("hevc") => cfg.video.codec = crate::config::Codec::Hevc,
-        // Con otra calidad para la grabación larga: la placa codifica dos videos.
-        Some("grabar-propia") => (cfg.rec_same, cfg.rec_video.bitrate_mbps) = (false, 60),
         // Un número: la resolución del clip (lado corto en px).
         Some(r) if r.parse::<u32>().is_ok() => cfg.video.resolution = r.parse().unwrap(),
         _ => {}
@@ -186,9 +183,9 @@ pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::co
     cfg
 }
 
-/// Los escenarios que además graban de largo.
+/// El escenario que además graba de largo.
 pub fn records(scenario: Option<&str>) -> bool {
-    scenario.is_some_and(|s| s.starts_with("grabar"))
+    scenario == Some("grabar")
 }
 
 fn test_mode(args: &[String]) -> i32 {

@@ -22,6 +22,9 @@ use super::{Page, SettingsApp, CAPTURE_HINT};
 /// Calidades de video de un toque (Mbps): baja, media y alta.
 const QUALITY: [u32; 3] = [15, 30, 60];
 
+/// F11 sin nada más: la pantalla completa de los navegadores.
+const BROWSER_FULLSCREEN: (u32, u32) = (0x7A, 0);
+
 fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.label(RichText::new(title).family(bold()).size(28.0).color(TEXT));
     ui.label(RichText::new(sub).color(MUTED));
@@ -121,6 +124,7 @@ impl SettingsApp {
         ] {
             if nav_item(ui, label, self.page == page).clicked() {
                 self.page = page;
+                self.quality_changed = None;
                 self.end_capture();
                 // Al entrar a Clips se vuelven a buscar los monitores (pudo conectarse otro).
                 if page == Page::Clips {
@@ -168,7 +172,8 @@ impl SettingsApp {
     pub(super) fn clips_page(&mut self, ui: &mut egui::Ui) {
         page_title(ui, "Clips", "What gets recorded, how your clips look and where they're saved.");
         self.screen_section(ui);
-        self.video_section(ui);
+        self.length_section(ui);
+        self.quality_section(ui);
         self.storage_section(ui);
     }
 
@@ -176,7 +181,7 @@ impl SettingsApp {
         page_title(ui, "Recording", "Record as long as you want into a single video. You can keep saving clips meanwhile.");
         self.record_hero(ui);
         ui.add_space(22.0);
-        self.record_quality_section(ui);
+        self.quality_section(ui);
         self.record_file_section(ui);
     }
 
@@ -337,7 +342,10 @@ impl SettingsApp {
     /// Cómo se graba ahora, de un vistazo, con un acceso a cada página.
     fn summary_section(&mut self, ui: &mut egui::Ui) {
         let video = format!("{} · {}", video_label(self.cfg.video), self.monitor_label());
-        let record = if self.cfg.rec_same { "Same quality as clips".into() } else { video_label(self.cfg.rec_video) };
+        let record = match self.cfg.hotkey(GlobalAction::Record) {
+            (0, _) => "Same quality as your clips · no key set".into(),
+            (vk, mods) => format!("Same quality as your clips · {} starts and stops", hotkey_name(vk, mods)),
+        };
         let sounds: Vec<&str> = [(self.cfg.game_audio, "game"), (self.cfg.desktop_audio, "desktop"), (self.cfg.mic_audio, "microphone")]
             .into_iter()
             .filter_map(|(on, n)| on.then_some(n))
@@ -497,8 +505,8 @@ impl SettingsApp {
         });
     }
 
-    fn video_section(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Video", |ui| {
+    fn length_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Length", |ui| {
             let max = self.cfg.max_seconds();
             let key = hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods);
             let mut about = format!("How much is saved when you press {key}: the last {}.", fmt_secs(self.cfg.seconds));
@@ -509,42 +517,93 @@ impl SettingsApp {
                 slider_width(ui, 70.0);
                 ui.add(egui::Slider::new(&mut self.cfg.seconds, MIN_SECONDS..=max).step_by(5.0).custom_formatter(|v, _| fmt_secs(v as u32)));
             });
+        });
+    }
+
+    /// Cómo se codifica el video. Es la misma para los clips y la grabación larga: va en las dos páginas y lo avisa.
+    fn quality_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Video quality", |ui| {
+            // Siempre un renglón: al cambiar algo se destaca sin correr lo que hay debajo.
+            let (note, col) = match self.quality_changed {
+                None => ("Shared by clips and recordings: changing it changes both.", MUTED),
+                Some(Some(t)) if self.main_running && self.recorder.recording == Some(t) => {
+                    ("Changed for clips and recordings, once this recording ends.", TEXT)
+                }
+                Some(_) => ("Changed for clips and recordings.", TEXT),
+            };
+            ui.label(RichText::new(note).family(bold()).size(13.0).color(col));
             divider(ui);
-            video_rows(ui, &mut self.cfg.video, &mut self.custom_quality, "Higher quality makes bigger clips and lets fewer seconds fit in RAM.");
-            // Más calidad, menos segundos entran en la RAM: se recorta en el mismo cuadro.
-            self.cfg.seconds = self.cfg.seconds.min(self.cfg.max_seconds());
+            let before = self.cfg.video;
+            self.video_rows(ui);
+            if self.cfg.video != before {
+                self.quality_changed = Some(self.recorder.recording);
+                // Más calidad, menos segundos entran en la RAM: se recorta en el mismo cuadro.
+                self.cfg.seconds = self.cfg.seconds.min(self.cfg.max_seconds());
+            }
             self.encoder_row(ui);
         });
     }
 
-    /// La calidad de la grabación larga: la de los clips o una propia.
-    fn record_quality_section(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Video", |ui| {
-            let about = if self.cfg.rec_same {
-                format!("{}. Recording uses the video already compressed for your clips, so it only adds writing it to disk.", video_label(self.cfg.video))
-            } else {
-                "Your graphics card compresses a second video just for the recording: it uses a bit more of the card than with the same quality.".into()
-            };
-            setting(ui, "Same quality as clips", about, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    // Al separarla arranca igual que la de los clips.
-                    if toggle(ui, &mut self.cfg.rec_same).changed() && !self.cfg.rec_same && self.cfg.rec_video == Video::default() {
-                        self.cfg.rec_video = self.cfg.video;
-                    }
-                });
-            });
-            if !self.cfg.rec_same {
-                divider(ui);
-                video_rows(ui, &mut self.cfg.rec_video, &mut self.rec_custom_quality, "Higher quality makes bigger files.");
+    /// Las filas que eligen la calidad, la resolución, los cuadros por segundo y el formato.
+    fn video_rows(&mut self, ui: &mut egui::Ui) {
+        const COST: &str = "Higher quality makes bigger files and lets fewer seconds fit in a clip.";
+        let v = &mut self.cfg.video;
+        let by_hand = self.custom_quality || !QUALITY.contains(&v.bitrate_mbps);
+        let about = if by_hand {
+            format!("At 1080p and 60 fps, 40 to 60 Mbps already looks great; at 1440p or 4K, go for 80 or more. {COST}")
+        } else {
+            format!("How sharp the video looks. {COST}")
+        };
+        setting(ui, "Quality", about, |ui| {
+            // 0 = "Personalizada": se elige el bitrate a mano.
+            let mut q = if by_hand { 0 } else { v.bitrate_mbps };
+            let opts = [(QUALITY[0], "Low"), (QUALITY[1], "Medium"), (QUALITY[2], "High"), (0, "Custom")];
+            if seg(ui, &mut q, &opts) {
+                self.custom_quality = q == 0;
+                if q != 0 {
+                    v.bitrate_mbps = q;
+                }
             }
-            self.encoder_row(ui);
+            if by_hand {
+                slider_width(ui, 90.0);
+                ui.add(egui::Slider::new(&mut v.bitrate_mbps, MIN_MBPS..=MAX_MBPS).suffix(" Mbps"));
+            }
+        });
+        divider(ui);
+        setting(
+            ui,
+            "Resolution",
+            "Keeps your monitor's shape: if you play stretched, the video comes out stretched just as you see it. Lower resolution, lighter files.",
+            |ui| {
+                let labels = RESOLUTIONS.map(|r| if r == 0 { "Native".to_string() } else { format!("{r}p") });
+                let opts: Vec<(u32, &str)> = RESOLUTIONS.iter().zip(&labels).map(|(&r, l)| (r, l.as_str())).collect();
+                seg(ui, &mut v.resolution, &opts);
+            },
+        );
+        divider(ui);
+        setting(
+            ui,
+            "Frames per second",
+            "60 looks smooth in most games. 120 is smoother in fast games but makes bigger files; 30 makes the lightest ones.",
+            |ui| {
+                seg(ui, &mut v.fps, &[(30, "30"), (60, "60"), (120, "120")]);
+            },
+        );
+        divider(ui);
+        let about = match v.codec {
+            Codec::H264 => "MP4 video (H.264): plays on any PC, phone, Discord or WhatsApp.",
+            Codec::Hevc => "MP4 video (H.265): the same image in files a third lighter. Some PCs need “HEVC Video Extensions” (Microsoft Store) to play it, and Discord or WhatsApp may not play it. If your graphics card doesn't support it, it records in H.264.",
+        };
+        setting(ui, "Format", about, |ui| {
+            let opts = [(Codec::H264, Codec::H264.label()), (Codec::Hevc, Codec::Hevc.label())];
+            seg(ui, &mut v.codec, &opts);
         });
     }
 
     /// Dónde quedan las grabaciones y cuánto ocupan.
     fn record_file_section(&mut self, ui: &mut egui::Ui) {
         section(ui, "File", |ui| {
-            let v = self.cfg.recording_video();
+            let v = self.cfg.video;
             let hour = (v.codec.bitrate(v.bitrate_mbps) / 8 + AAC_BYTES_PER_SECOND) as f64 * 3600.0;
             let mut about = String::from("At most, with everything moving: a still screen takes much less.");
             if let Some(free) = self.free {
@@ -607,8 +666,12 @@ impl SettingsApp {
                 if optional {
                     divider(ui);
                 }
-                setting(ui, a.label(), a.about(), |ui| {
-                    let (vk, mods) = self.cfg.hotkey(a);
+                let (vk, mods) = self.cfg.hotkey(a);
+                let mut about = a.about().to_string();
+                if (vk, mods) == BROWSER_FULLSCREEN {
+                    about += " While Clippy is open, F11 won't put your browser in full screen.";
+                }
+                setting(ui, a.label(), about, |ui| {
                     let capturing = self.capturing == Some(a);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         if optional && vk != 0 && !capturing && button(ui, "Remove", Kind::Ghost).clicked() {
@@ -753,61 +816,6 @@ fn video_label(v: Video) -> String {
         r => format!("{r}p"),
     };
     format!("{res} · {} fps · {} Mbps · {}", v.fps, v.bitrate_mbps, v.codec.label())
-}
-
-/// Las filas que eligen cómo se codifica un video: calidad, resolución, cuadros por segundo y formato. `custom`: se eligió
-/// "Personalizada" (aunque el valor coincida con uno de los fijos). `cost`: qué cuesta más calidad.
-fn video_rows(ui: &mut egui::Ui, v: &mut Video, custom: &mut bool, cost: &str) {
-    let by_hand = *custom || !QUALITY.contains(&v.bitrate_mbps);
-    let about = if by_hand {
-        format!("At 1080p and 60 fps, 40 to 60 Mbps already looks great; at 1440p or 4K, go for 80 or more. {cost}")
-    } else {
-        format!("How sharp the video looks. {cost}")
-    };
-    setting(ui, "Quality", about, |ui| {
-        // 0 = "Personalizada": se elige el bitrate a mano.
-        let mut q = if by_hand { 0 } else { v.bitrate_mbps };
-        let opts = [(QUALITY[0], "Low"), (QUALITY[1], "Medium"), (QUALITY[2], "High"), (0, "Custom")];
-        if seg(ui, &mut q, &opts) {
-            *custom = q == 0;
-            if q != 0 {
-                v.bitrate_mbps = q;
-            }
-        }
-        if by_hand {
-            slider_width(ui, 90.0);
-            ui.add(egui::Slider::new(&mut v.bitrate_mbps, MIN_MBPS..=MAX_MBPS).suffix(" Mbps"));
-        }
-    });
-    divider(ui);
-    setting(
-        ui,
-        "Resolution",
-        "Keeps your monitor's shape: if you play stretched, the video comes out stretched just as you see it. Lower resolution, lighter files.",
-        |ui| {
-            let labels = RESOLUTIONS.map(|r| if r == 0 { "Native".to_string() } else { format!("{r}p") });
-            let opts: Vec<(u32, &str)> = RESOLUTIONS.iter().zip(&labels).map(|(&r, l)| (r, l.as_str())).collect();
-            seg(ui, &mut v.resolution, &opts);
-        },
-    );
-    divider(ui);
-    setting(
-        ui,
-        "Frames per second",
-        "60 looks smooth in most games. 120 is smoother in fast games but makes bigger files; 30 makes the lightest ones.",
-        |ui| {
-            seg(ui, &mut v.fps, &[(30, "30"), (60, "60"), (120, "120")]);
-        },
-    );
-    divider(ui);
-    let about = match v.codec {
-        Codec::H264 => "MP4 video (H.264): plays on any PC, phone, Discord or WhatsApp.",
-        Codec::Hevc => "MP4 video (H.265): the same image in files a third lighter. Some PCs need “HEVC Video Extensions” (Microsoft Store) to play it, and Discord or WhatsApp may not play it. If your graphics card doesn't support it, it records in H.264.",
-    };
-    setting(ui, "Format", about, |ui| {
-        let opts = [(Codec::H264, Codec::H264.label()), (Codec::Hevc, Codec::Hevc.label())];
-        seg(ui, &mut v.codec, &opts);
-    });
 }
 
 /// Ajuste de audio: interruptor y volumen (hasta `max` %).

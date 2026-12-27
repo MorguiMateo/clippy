@@ -50,7 +50,7 @@ y podés pasar igual los segundos.
   - `juegos`: el modo "Solo juegos".
   - `cursor`: el cursor dibujado.
   - `hevc`: H.265.
-  - `grabar` y `grabar-propia`: además, una grabación larga con la calidad de los clips o con otra.
+  - `grabar`: además, una grabación larga.
   - `720`, `1080` o `1440`: la resolución del clip.
 - **Encoder por procesador**: agregá `CLIPPY_CPU_ENCODER=1`.
 - **Con un juego**: corré a la par el juego de mentira desde una copia del exe con otro nombre (si se llama "clippy",
