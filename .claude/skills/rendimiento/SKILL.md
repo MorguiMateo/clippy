@@ -51,6 +51,8 @@ y podés pasar igual los segundos.
   - `cursor`: el cursor dibujado.
   - `hevc`: H.265.
   - `grabar`: además, una grabación larga.
+  - `camara` y `grabar-camara`: con una cámara simulada todo el tiempo, o solo durante la grabación larga. Hay que pasarle un
+    video con `CLIPPY_TEST_CAMERA=<archivo>` que dure más que la prueba. Nunca prendas la cámara de verdad para medir.
   - `720`, `1080` o `1440`: la resolución del clip.
 - **Encoder por procesador**: agregá `CLIPPY_CPU_ENCODER=1`.
 - **Con un juego**: corré a la par el juego de mentira desde una copia del exe con otro nombre (si se llama "clippy",

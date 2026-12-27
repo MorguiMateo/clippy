@@ -1,4 +1,4 @@
-//! Páginas de la ventana principal: navegación, Inicio, Clips, Grabación, Audio, Atajos y General.
+//! Páginas de la ventana principal: navegación, Inicio, Clips, Grabación, Cámara, Audio, Atajos y General.
 //! Cada ajuste va en una fila `setting` con su nombre, qué hace y el control.
 
 use std::time::{Duration, SystemTime};
@@ -9,10 +9,13 @@ use crate::app::autostart;
 use crate::app::keys::hotkey_name;
 use crate::app::mode::{post_tray, Mode, WM_RECORD};
 use crate::app::update;
-use crate::config::{CaptureMode, Codec, GlobalAction, Video, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RECORD_VK, RESOLUTIONS};
+use crate::config::{
+    CameraWhen, CaptureMode, Codec, GlobalAction, Video, MAX_CAMERA, MAX_MBPS, MAX_SECONDS, MIN_CAMERA, MIN_MBPS, MIN_SECONDS, RECORD_VK,
+    RESOLUTIONS,
+};
 use crate::log::app_dir;
 use crate::mf::AAC_BYTES_PER_SECOND;
-use crate::record::{audio, screen, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
+use crate::record::{audio, cameras, screen, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
 use crate::ui_kit::sound;
 use crate::ui_kit::theme::*;
 use crate::ui_kit::window::open_folder;
@@ -118,6 +121,7 @@ impl SettingsApp {
             (Page::Home, "Home"),
             (Page::Clips, "Clips"),
             (Page::Recording, "Recording"),
+            (Page::Camera, "Camera"),
             (Page::Audio, "Audio"),
             (Page::Keys, "Shortcuts"),
             (Page::General, "General"),
@@ -130,6 +134,8 @@ impl SettingsApp {
                 if page == Page::Clips {
                     self.monitors = monitors();
                 }
+                // Lo mismo con las cámaras.
+                self.cameras = None;
             }
         }
     }
@@ -183,6 +189,13 @@ impl SettingsApp {
         ui.add_space(22.0);
         self.quality_section(ui);
         self.record_file_section(ui);
+    }
+
+    pub(super) fn camera_page(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Camera", "Put yourself in a corner of your clips and recordings.");
+        self.camera_hero(ui);
+        ui.add_space(22.0);
+        self.camera_section(ui);
     }
 
     pub(super) fn audio_page(&mut self, ui: &mut egui::Ui) {
@@ -351,10 +364,11 @@ impl SettingsApp {
             .filter_map(|(on, n)| on.then_some(n))
             .collect();
         let audio = if sounds.is_empty() { "No sound".to_string() } else { format!("Records {}", sounds.join(", ")) };
+        let camera = self.camera_label().to_string();
         section(ui, "Right now", |ui| {
-            for (i, (title, value, page)) in
-                [("Clips", video, Page::Clips), ("Recording", record, Page::Recording), ("Audio", audio, Page::Audio)].into_iter().enumerate()
-            {
+            let rows =
+                [("Clips", video, Page::Clips), ("Recording", record, Page::Recording), ("Camera", camera, Page::Camera), ("Audio", audio, Page::Audio)];
+            for (i, (title, value, page)) in rows.into_iter().enumerate() {
                 if i > 0 {
                     divider(ui);
                 }
@@ -597,6 +611,108 @@ impl SettingsApp {
         setting(ui, "Format", about, |ui| {
             let opts = [(Codec::H264, Codec::H264.label()), (Codec::Hevc, Codec::Hevc.label())];
             seg(ui, &mut v.codec, &opts);
+        });
+    }
+
+    /// Cuándo se ve la cámara, en pocas palabras.
+    fn camera_label(&self) -> &'static str {
+        match self.cfg.camera.when {
+            CameraWhen::Off => "Off",
+            CameraWhen::Recording => "While recording",
+            CameraWhen::Always => "Always, in clips and recordings",
+        }
+    }
+
+    /// Tarjeta principal de Cámara: en qué parte del video va.
+    fn camera_hero(&mut self, ui: &mut egui::Ui) {
+        /// Lo que se muestra al lado de la pantalla, si entra.
+        const TEXT_W: f32 = 240.0;
+        let error = self.recorder.camera.clone().filter(|_| self.main_running);
+        let cam = &mut self.cfg.camera;
+        hero_card(ui, |ui| {
+            let total = ui.available_width();
+            let wide = total >= 600.0;
+            let screen = ui.input(|i| i.viewport().monitor_size).filter(|s| s.y > 0.0).map_or(16.0 / 9.0, |s| s.x / s.y);
+            let mut picker = |ui: &mut egui::Ui, w: f32| {
+                // Casi todas las cámaras son 16:9.
+                let h = cam.size as f32 / 100.0;
+                placer(ui, w, screen, egui::vec2(h * 16.0 / 9.0 / screen, h), "Camera", &mut cam.x, &mut cam.y).on_hover_text("Drag it anywhere");
+            };
+            let text = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new("Where your camera goes").family(bold()).size(20.0).color(TEXT));
+                let about = "Drag the box. The camera becomes part of the video: it can't be moved or taken out later.";
+                ui.add(egui::Label::new(RichText::new(about).color(MUTED)).wrap());
+                if let Some(e) = error {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(format!("{e} Clippy keeps trying by itself.")).size(12.5).color(DANGER)).wrap());
+                }
+            };
+            if wide {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                    picker(ui, (total - TEXT_W - 24.0).min(460.0));
+                    ui.vertical(text);
+                });
+            } else {
+                text(ui);
+                ui.add_space(12.0);
+                picker(ui, total);
+            }
+        });
+    }
+
+    fn camera_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Settings", |ui| {
+            let about = match self.cfg.camera.when {
+                CameraWhen::Off => "Your camera stays off: Clippy doesn't open it.",
+                CameraWhen::Recording => "It turns on when you start recording and off when you stop. Clips you save meanwhile have it too.",
+                CameraWhen::Always => "Clips are made of the last seconds, so your camera and its light stay on the whole time. Pausing clips turns it off.",
+            };
+            setting(ui, "Show your camera", about, |ui| {
+                let opts = [(CameraWhen::Off, "Off"), (CameraWhen::Recording, "While recording"), (CameraWhen::Always, "Always")];
+                seg(ui, &mut self.cfg.camera.when, &opts);
+            });
+            divider(ui);
+            setting(ui, "Camera", "Which camera to use. Automatic takes the first one Windows finds.", |ui| self.camera_picker(ui));
+            divider(ui);
+            setting(ui, "Size", "How much of the video's height it takes.", |ui| {
+                slider_width(ui, 70.0);
+                ui.add(egui::Slider::new(&mut self.cfg.camera.size, MIN_CAMERA..=MAX_CAMERA).suffix(" %"));
+            });
+        });
+    }
+
+    fn camera_picker(&mut self, ui: &mut egui::Ui) {
+        const AUTO: &str = "Automatic";
+        // Se buscan recién acá: no prende ninguna.
+        let found = self.cameras.get_or_insert_with(cameras).clone();
+        let current = if found.is_empty() {
+            "No camera connected".to_string()
+        } else if self.cfg.camera.device.is_empty() {
+            AUTO.to_string()
+        } else {
+            found.iter().find(|(id, _)| *id == self.cfg.camera.device).map_or_else(|| "Camera disconnected".into(), |(_, n)| n.clone())
+        };
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, "Refresh", Kind::Secondary).on_hover_text("Look for connected cameras").clicked() {
+                    self.cameras = None;
+                }
+                let w = ui.available_width() - 8.0;
+                egui::ComboBox::from_id_salt("camera")
+                    .width(w)
+                    .truncate()
+                    .selected_text(current.clone())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.cfg.camera.device, String::new(), AUTO);
+                        for (id, name) in found {
+                            ui.selectable_value(&mut self.cfg.camera.device, id, name);
+                        }
+                    })
+                    .response
+                    .on_hover_text(current);
+            });
         });
     }
 

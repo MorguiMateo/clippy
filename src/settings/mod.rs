@@ -60,6 +60,8 @@ struct SettingsApp {
     /// Carpeta de los clips y las de cada juego, con sus fechas, la última vez que se contaron.
     clips_seen: Vec<(PathBuf, Option<SystemTime>)>,
     mics: Vec<(String, String)>,
+    /// Cámaras conectadas (id, nombre), desde que se entró a su página.
+    cameras: Option<Vec<(String, String)>>,
     /// Monitores conectados (nombre de Windows, cómo se muestra), para elegir cuál grabar.
     monitors: Vec<(String, String)>,
     /// Versión nueva disponible y estado de la descarga.
@@ -92,6 +94,7 @@ enum Page {
     Home,
     Clips,
     Recording,
+    Camera,
     Audio,
     Keys,
     General,
@@ -117,6 +120,7 @@ impl SettingsApp {
             clips: (0, None),
             clips_seen: Vec::new(),
             mics: audio::capture_devices(),
+            cameras: None,
             monitors: pages::monitors(),
             update: None,
             update_status: Default::default(),
@@ -326,6 +330,7 @@ impl eframe::App for SettingsApp {
                             Page::Home => self.home_page(ui),
                             Page::Clips => self.clips_page(ui),
                             Page::Recording => self.recording_page(ui),
+                            Page::Camera => self.camera_page(ui),
                             Page::Audio => self.audio_page(ui),
                             Page::Keys => self.keys_page(ui),
                             Page::General => self.general_page(ui),

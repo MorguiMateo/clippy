@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{
 };
 
 use super::audio::{self, Audio, AudioBuf, Source};
+use super::camera::{Camera, Layer};
 use super::capture::{Aim, Capture, DeviceLost};
 use super::clock::{now_100ns, Timer};
 use super::convert::Converter;
@@ -28,7 +29,7 @@ use super::recording::Recording;
 use super::track::{self, Input, Track};
 use super::watch::{self, Beat};
 use super::{game, mux, screen};
-use crate::config::{max_seconds, CaptureMode, Config, Video};
+use crate::config::{max_seconds, CameraWhen, CaptureMode, Config, Video};
 use crate::editor::library::{clean_name, next_stem};
 use crate::log::log;
 use crate::mf::{frames_at, time_of, Mf};
@@ -40,7 +41,7 @@ pub enum Cmd {
     /// Empezar o terminar una grabación larga.
     Record(bool),
     /// Cambios que no necesitan reiniciar el video (duración, audio, sonido, carpeta).
-    Update(Config),
+    Update(Box<Config>),
     Stop,
 }
 
@@ -61,6 +62,8 @@ pub enum Event {
     RecordFailed(String),
     /// Se graba, pero no como se pidió.
     RecordNote(String),
+    /// Por qué no se ve la cámara que se pidió, o None cuando se ve o ya no hace falta. Se sigue grabando sin ella.
+    Camera(Option<String>),
     Error(String),
     /// Cambió el juego detectado (nombre del ejecutable sin ".exe").
     Game(Option<String>),
@@ -117,7 +120,7 @@ impl Recorder {
     }
 
     pub fn update(&self, cfg: Config) {
-        let _ = self.tx.send(Cmd::Update(cfg));
+        let _ = self.tx.send(Cmd::Update(Box::new(cfg)));
     }
 }
 
@@ -268,6 +271,7 @@ const LOST_FOR: Duration = Duration::from_secs(5);
 fn thread_main(plan: Plan, rx: Receiver<Cmd>, notify: Notify, beat: &Beat) {
     let Plan { mut cfg, video, record } = plan;
     let mut recording = Recording::new(record, notify.clone());
+    let mut camera = Camera::new(notify.clone());
     let _mf = Mf::init();
     set_priority(HIGH_PRIORITY_CLASS);
     unsafe {
@@ -283,7 +287,7 @@ fn thread_main(plan: Plan, rx: Receiver<Cmd>, notify: Notify, beat: &Beat) {
     while beat.turn(false) {
         let mut untested = None;
         let begun = Instant::now();
-        let end = session(&mut cfg, video, &rx, &notify, &mut recording, &mut target, &mut failing, align, &mut untested, beat);
+        let end = session(&mut cfg, video, &rx, &notify, &mut recording, &mut camera, &mut target, &mut failing, align, &mut untested, beat);
         recording.cut();
         match end {
             Ok(End::Stop) => break,
@@ -318,7 +322,7 @@ fn thread_main(plan: Plan, rx: Receiver<Cmd>, notify: Notify, beat: &Beat) {
                 }
                 match rx.recv_timeout(if quick { LOST_RETRY } else { RETRY }) {
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(Cmd::Update(c)) => cfg = c,
+                    Ok(Cmd::Update(c)) => cfg = *c,
                     Ok(Cmd::Record(true)) => recording.start(),
                     Ok(Cmd::Record(false)) => recording.stop(|_, _| None),
                     Ok(Cmd::Save(_)) => {
@@ -571,6 +575,7 @@ fn session(
     rx: &Receiver<Cmd>,
     notify: &Notify,
     recording: &mut Recording,
+    camera: &mut Camera,
     target: &mut Target,
     failing: &mut Option<String>,
     align: bool,
@@ -641,6 +646,8 @@ fn session(
     let mut next_frame = 0i64;
     let mut packets: VecDeque<Packet> = VecDeque::new();
     let mut out = Vec::new();
+    // La última imagen de la cámara.
+    let mut layer: Option<Layer> = None;
     // Desde cuándo el juego está adelante en el monitor que se graba.
     let mut front_since: Option<i64> = None;
     #[cfg(feature = "devtools")]
@@ -683,7 +690,7 @@ fn session(
                     }
                 }
                 Ok(Cmd::Update(c)) => {
-                    *cfg = c;
+                    *cfg = *c;
                     cap.set_cursor(cfg.cursor_on());
                     au.sync(cfg, now_100ns() - t0);
                 }
@@ -826,6 +833,18 @@ fn session(
             }
             missed = cap.version == before && cap.moving(at);
         }
+        let cam = &cfg.camera;
+        let show = match cam.when {
+            CameraWhen::Off => false,
+            CameraWhen::Recording => recording.wanted(),
+            CameraWhen::Always => true,
+        };
+        // En "Solo juegos", sin un juego no hay nada para grabar: la cámara tampoco se prende.
+        let live = cfg.capture_mode == CaptureMode::Screen || au.game.pid().is_some();
+        camera.turn((show && live).then(|| (cam.device.as_str(), cam.height(h))), &cap.device, &cap.context, &mut layer);
+        if layer.is_some() && conv.as_ref().is_some_and(|c| !c.layers) {
+            camera.unsupported();
+        }
         if let Some(f) = &cap.latest {
             if !conv.as_ref().is_some_and(|c| c.is_for(f)) {
                 conv = Some(cap.check(Converter::new(&cap.device, &cap.context, f, w, h, fps, pool))?);
@@ -895,7 +914,7 @@ fn session(
                     // Con un juego, nunca: muchos dibujan su propio cursor y el de Windows queda quieto en el medio.
                     cap.draw_cursor(au.game.pid().is_none());
                     if let Some(f) = &cap.latest {
-                        cap.check(c.convert(f, pts, cap.version))?;
+                        cap.check(c.convert(f, pts, cap.version, layer.as_ref().map(|l| l.over(cam, (w, h)))))?;
                     }
                 } else {
                     cap.check(c.black(pts))?;
