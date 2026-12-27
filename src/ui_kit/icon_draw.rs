@@ -1,27 +1,39 @@
 // Dibujo de íconos sin dependencias (lo usa también build.rs para el ícono del .exe).
 #![allow(dead_code)]
 
+/// Lo que muestra el ícono de la bandeja.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Light {
+    /// En pausa o sin poder grabar: anillo gris.
+    Off,
+    /// Guardando los últimos segundos: disco blanco con punto negro.
+    On,
+    /// Grabando de largo: disco blanco con punto rojo, más grande.
+    Recording,
+}
+
 /// Ícono de estado (bandeja). RGBA sin premultiplicar.
-/// Grabando: disco blanco con punto negro. Pausado: anillo gris.
-pub fn status_rgba(size: u32, on: bool) -> Vec<u8> {
+pub fn status_rgba(size: u32, light: Light) -> Vec<u8> {
     let s = size as f32;
     let c = s / 2.0;
     let r_out = s * 0.46;
     let border = (s / 16.0).max(1.0);
-    let r_dot = s * 0.17;
+    let recording = light == Light::Recording;
+    let r_dot = s * if recording { 0.26 } else { 0.17 };
     let mut v = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
             let d = dist(x, y, c);
             let cov = |r: f32| (r - d + 0.5).clamp(0.0, 1.0);
-            let (lum, a) = if on {
-                let inner = cov(r_out - border);
-                let dot = cov(r_dot);
-                (20.0 + 225.0 * inner * (1.0 - dot), cov(r_out))
+            let (rgb, a) = if light == Light::Off {
+                ([150; 3], cov(r_out) * (1.0 - cov(r_out - border * 2.0)))
             } else {
-                (150.0, cov(r_out) * (1.0 - cov(r_out - border * 2.0)))
+                let dot = cov(r_dot);
+                let lum = 20.0 + 225.0 * cov(r_out - border) * (1.0 - dot);
+                let red = if recording { 210.0 * dot } else { 0.0 };
+                ([(lum + red).min(255.0) as u8, lum as u8, lum as u8], cov(r_out))
             };
-            put(&mut v, size, x, y, [lum as u8; 3], a);
+            put(&mut v, size, x, y, rgb, a);
         }
     }
     v

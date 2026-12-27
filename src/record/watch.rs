@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::capture::Duplication;
-use super::recorder::{Cmd, Event, Notify};
-use crate::config::Config;
+use super::recorder::{Cmd, Event, Notify, Plan};
 use crate::log::log;
 
 /// Cada cuánto se mira si el hilo sigue dando vueltas.
@@ -44,21 +43,21 @@ impl Beat {
 }
 
 /// Graba con `record` en otro hilo hasta que llega `Cmd::Stop` y le pasa los pedidos de `rx`.
-pub fn run(mut cfg: Config, rx: Receiver<Cmd>, notify: Notify, record: fn(Config, Receiver<Cmd>, Notify, &Beat)) {
-    while !watch(&mut cfg, &rx, &notify, record) {}
+pub fn run(mut plan: Plan, rx: Receiver<Cmd>, notify: Notify, record: fn(Plan, Receiver<Cmd>, Notify, &Beat)) {
+    while !watch(&mut plan, &rx, &notify, record) {}
 }
 
 /// Un hilo de grabación, hasta que termina (true) o queda colgado (false).
-fn watch(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, record: fn(Config, Receiver<Cmd>, Notify, &Beat)) -> bool {
+fn watch(plan: &mut Plan, rx: &Receiver<Cmd>, notify: &Notify, record: fn(Plan, Receiver<Cmd>, Notify, &Beat)) -> bool {
     let beat = Arc::new(Beat::default());
     let (tx, worker_rx) = mpsc::channel();
     // Se corta cuando termina el hilo.
     let (alive, done) = mpsc::channel::<()>();
     let worker = {
-        let (cfg, notify, beat) = (cfg.clone(), notify.clone(), beat.clone());
+        let (plan, notify, beat) = (plan.clone(), notify.clone(), beat.clone());
         std::thread::Builder::new().name("clippy-rec".into()).spawn(move || {
             let _alive: Sender<()> = alive;
-            record(cfg, worker_rx, notify, &beat)
+            record(plan, worker_rx, notify, &beat)
         })
     };
     if let Err(e) = worker {
@@ -91,8 +90,10 @@ fn watch(cfg: &mut Config, rx: &Receiver<Cmd>, notify: &Notify, record: fn(Confi
             }
             Ok(cmd) => {
                 match &cmd {
-                    Cmd::Update(c) => *cfg = c.clone(),
-                    _ => asked += 1,
+                    Cmd::Update(c) => plan.cfg = c.clone(),
+                    Cmd::Record(on) => plan.record = *on,
+                    Cmd::Save(_) => asked += 1,
+                    Cmd::Stop => {}
                 }
                 let _ = tx.send(cmd);
             }

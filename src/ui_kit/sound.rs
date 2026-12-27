@@ -11,7 +11,14 @@ const SAVED_NOTES: [(f32, f32); 2] = [(1046.5, 0.075), (1568.0, 0.130)];
 /// Duración del sonido de guardado (100 ns), para silenciarlo en el audio grabado.
 pub const SAVED_LEN: i64 = ((SAVED_NOTES[0].1 + SAVED_NOTES[1].1) * 1e7) as i64;
 
+/// Empieza una grabación larga: Mi6 dos veces. Termina: Mi6 -> La5. Duran lo mismo.
+const RECORD_NOTES: [(f32, f32); 2] = [(1318.5, 0.090), (1318.5, 0.150)];
+const RECORD_STOP_NOTES: [(f32, f32); 2] = [(1318.5, 0.090), (880.0, 0.150)];
+pub const RECORD_LEN: i64 = ((RECORD_NOTES[0].1 + RECORD_NOTES[1].1) * 1e7) as i64;
+
 static SAVED: OnceLock<Vec<u8>> = OnceLock::new();
+static RECORD_STARTED: OnceLock<Vec<u8>> = OnceLock::new();
+static RECORD_STOPPED: OnceLock<Vec<u8>> = OnceLock::new();
 static PAUSED: OnceLock<Vec<u8>> = OnceLock::new();
 static RESUMED: OnceLock<Vec<u8>> = OnceLock::new();
 
@@ -25,12 +32,20 @@ pub fn play_saved() {
     play(SAVED.get_or_init(|| make(&SAVED_NOTES)));
 }
 
-/// Grabación en pausa: dos notas descendentes graves (Sol5 -> Do5).
+pub fn play_record_started() {
+    play(RECORD_STARTED.get_or_init(|| make(&RECORD_NOTES)));
+}
+
+pub fn play_record_stopped() {
+    play(RECORD_STOPPED.get_or_init(|| make(&RECORD_STOP_NOTES)));
+}
+
+/// Clips en pausa: dos notas descendentes graves (Sol5 -> Do5).
 pub fn play_paused() {
     play(PAUSED.get_or_init(|| make(&[(784.0, 0.08), (523.25, 0.16)])));
 }
 
-/// Grabación reanudada: dos notas ascendentes graves (Do5 -> Sol5).
+/// Clips otra vez en marcha: dos notas ascendentes graves (Do5 -> Sol5).
 pub fn play_resumed() {
     play(RESUMED.get_or_init(|| make(&[(523.25, 0.08), (784.0, 0.16)])));
 }

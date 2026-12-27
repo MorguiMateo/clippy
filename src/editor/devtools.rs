@@ -132,7 +132,7 @@ pub fn test_cli(args: &[String]) -> i32 {
                     constant: p.get(3) == Some(&"c"),
                 }
             });
-            let opts = media::ExportOpts { bitrate: cfg.bitrate_mbps * 1_000_000, target };
+            let opts = media::ExportOpts { bitrate: cfg.video.bitrate_mbps * 1_000_000, target };
             let t = Instant::now();
             match media::export(&edit, &out, &opts, &Progress::new()) {
                 Ok(m) => {

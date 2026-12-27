@@ -12,7 +12,8 @@ use crate::app::mode::{close_tray, find_tray, post_tray, Window, WM_HOTKEY_SUSPE
 use crate::app::status::{self, Status};
 use crate::app::update;
 use crate::config::{self, Config, GlobalAction};
-use crate::record::audio;
+use crate::editor::library::videos_in;
+use crate::record::{audio, free_space};
 use crate::ui_kit::theme::*;
 use crate::ui_kit::watch::Watcher;
 use crate::ui_kit::window::{maximize_once, single_instance, window_options};
@@ -80,11 +81,16 @@ struct SettingsApp {
     confirm_quit: bool,
     /// Se eligió "Personalizada" en la calidad (aunque el valor coincida con uno de los fijos).
     custom_quality: bool,
+    /// Se cambió la calidad desde que se entró a la página. Lleva la grabación larga que estaba en curso (`Status::recording`).
+    quality_changed: Option<Option<u64>>,
+    /// Lugar libre en el disco de los clips (bytes).
+    free: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
+    Clips,
     Recording,
     Audio,
     Keys,
@@ -124,6 +130,8 @@ impl SettingsApp {
             page: Page::Home,
             confirm_quit: false,
             custom_quality: false,
+            quality_changed: None,
+            free: None,
         };
         s.poll_outside();
         s
@@ -233,6 +241,7 @@ impl SettingsApp {
         if !self.watcher.take_changed() {
             return;
         }
+        self.free = free_space(&self.cfg.output_dir);
         self.main_running = find_tray().is_some();
         self.recorder = status::load();
         // La grabadora escribe update.json cuando encuentra una versión nueva: el botón aparece al toque,
@@ -315,6 +324,7 @@ impl eframe::App for SettingsApp {
                         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                         match self.page {
                             Page::Home => self.home_page(ui),
+                            Page::Clips => self.clips_page(ui),
                             Page::Recording => self.recording_page(ui),
                             Page::Audio => self.audio_page(ui),
                             Page::Keys => self.keys_page(ui),
@@ -395,16 +405,9 @@ fn count_clips(dirs: &[(PathBuf, Option<SystemTime>)]) -> (usize, Option<SystemT
     let mut n = 0;
     let mut last = None;
     for (dir, _) in dirs {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
-                n += 1;
-                if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
-                    if last.is_none_or(|l| m > l) {
-                        last = Some(m);
-                    }
-                }
-            }
+        for p in videos_in(dir).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))) {
+            n += 1;
+            last = last.max(std::fs::metadata(&p).and_then(|m| m.modified()).ok());
         }
     }
     (n, last)

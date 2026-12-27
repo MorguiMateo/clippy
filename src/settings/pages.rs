@@ -1,16 +1,17 @@
-//! Páginas de la ventana principal: navegación, Inicio, Grabación, Audio, Atajos y General.
+//! Páginas de la ventana principal: navegación, Inicio, Clips, Grabación, Audio, Atajos y General.
 //! Cada ajuste va en una fila `setting` con su nombre, qué hace y el control.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use eframe::egui::{self, Align, Layout, Margin, RichText};
 
 use crate::app::autostart;
 use crate::app::keys::hotkey_name;
-use crate::app::mode::Mode;
+use crate::app::mode::{post_tray, Mode, WM_RECORD};
 use crate::app::update;
-use crate::config::{CaptureMode, Codec, GlobalAction, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RESOLUTIONS};
+use crate::config::{CaptureMode, Codec, GlobalAction, Video, MAX_MBPS, MAX_SECONDS, MIN_MBPS, MIN_SECONDS, RECORD_VK, RESOLUTIONS};
 use crate::log::app_dir;
+use crate::mf::AAC_BYTES_PER_SECOND;
 use crate::record::{audio, screen, Device, CPU_MAX_FPS, CPU_MAX_SHORT};
 use crate::ui_kit::sound;
 use crate::ui_kit::theme::*;
@@ -20,6 +21,9 @@ use super::{Page, SettingsApp, CAPTURE_HINT};
 
 /// Calidades de video de un toque (Mbps): baja, media y alta.
 const QUALITY: [u32; 3] = [15, 30, 60];
+
+/// F11 sin nada más: la pantalla completa de los navegadores.
+const BROWSER_FULLSCREEN: (u32, u32) = (0x7A, 0);
 
 fn page_title(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.label(RichText::new(title).family(bold()).size(28.0).color(TEXT));
@@ -40,6 +44,12 @@ fn slider_width(ui: &mut egui::Ui, value_w: f32) {
 impl SettingsApp {
     /// Barra lateral: logo y versión, estado de la grabación, secciones y acceso al editor.
     pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
+        // El pie queda fijo; con la ventana baja, lo de arriba se desplaza en vez de quedar tapado.
+        egui::TopBottomPanel::bottom("nav_foot").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| self.nav_foot(ui));
+        egui::ScrollArea::vertical().show(ui, |ui| self.nav_top(ui));
+    }
+
+    fn nav_top(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             app_mark(ui, 30.0);
             ui.label(RichText::new("Clippy").family(bold()).size(20.0).color(TEXT));
@@ -51,22 +61,26 @@ impl SettingsApp {
             ui.set_width(ui.available_width());
             if self.main_running {
                 // Si no puede grabar se ve acá, en todas las páginas, con el motivo (la bandeja avisa una sola vez).
-                let error = self.recorder.error.clone().filter(|_| self.cfg.enabled);
-                let hidden = self.recorder.hidden.clone().filter(|_| self.cfg.enabled && error.is_none());
+                let elapsed = self.recording_for(ui.ctx());
+                let working = self.cfg.enabled || elapsed.is_some();
+                let error = self.recorder.error.clone().filter(|_| working);
+                let hidden = self.recorder.hidden.clone().filter(|_| working && error.is_none());
                 ui.horizontal(|ui| {
                     let (txt, dot, col) = if error.is_some() {
-                        ("Can't record", DANGER, DANGER)
+                        ("Can't record".to_string(), DANGER, DANGER)
                     } else if hidden.is_some() {
-                        ("Can't see the game", DANGER, DANGER)
+                        ("Can't see the game".into(), DANGER, DANGER)
+                    } else if let Some(s) = elapsed {
+                        (format!("Recording {}", fmt_clock(s)), REC, TEXT)
                     } else if self.cfg.enabled {
-                        ("Recording", REC, TEXT)
+                        ("Clips on".into(), WHITE, TEXT)
                     } else {
-                        ("Paused", MUTED, MUTED)
+                        ("Clips paused".into(), MUTED, MUTED)
                     };
                     status_dot(ui, dot);
                     ui.label(RichText::new(txt).family(bold()).color(col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        toggle(ui, &mut self.cfg.enabled).on_hover_text(if self.cfg.enabled { "Pause" } else { "Resume" });
+                        toggle(ui, &mut self.cfg.enabled).on_hover_text(if self.cfg.enabled { "Pause clips" } else { "Resume clips" });
                     });
                 });
                 let sub = if let Some(e) = error {
@@ -79,8 +93,10 @@ impl SettingsApp {
                         Some(g) => format!("{g} · {key} saves the last {secs}"),
                         None => format!("{key} saves the last {secs}"),
                     }
+                } else if elapsed.is_some() {
+                    "The last seconds aren't being kept".into()
                 } else {
-                    "Nothing is being saved".into()
+                    "The last seconds aren't being kept. You can still record.".into()
                 };
                 ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(MUTED)).wrap());
             } else {
@@ -100,6 +116,7 @@ impl SettingsApp {
         ui.add_space(2.0);
         for (page, label) in [
             (Page::Home, "Home"),
+            (Page::Clips, "Clips"),
             (Page::Recording, "Recording"),
             (Page::Audio, "Audio"),
             (Page::Keys, "Shortcuts"),
@@ -107,14 +124,18 @@ impl SettingsApp {
         ] {
             if nav_item(ui, label, self.page == page).clicked() {
                 self.page = page;
+                self.quality_changed = None;
                 self.end_capture();
-                // Al entrar a Grabación se vuelven a buscar los monitores (pudo conectarse otro).
-                if page == Page::Recording {
+                // Al entrar a Clips se vuelven a buscar los monitores (pudo conectarse otro).
+                if page == Page::Clips {
                     self.monitors = monitors();
                 }
             }
         }
+    }
 
+    /// Lo de abajo, armado de abajo hacia arriba.
+    fn nav_foot(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             if wide_button(ui, "Quit Clippy", Kind::Danger, 36.0).on_hover_text("Stops recording and closes everything").clicked() {
                 self.confirm_quit = true;
@@ -148,15 +169,24 @@ impl SettingsApp {
         self.summary_section(ui);
     }
 
-    pub(super) fn recording_page(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "Recording", "What gets recorded, how it looks and where clips are saved.");
+    pub(super) fn clips_page(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Clips", "What gets recorded, how your clips look and where they're saved.");
         self.screen_section(ui);
-        self.video_section(ui);
+        self.length_section(ui);
+        self.quality_section(ui);
         self.storage_section(ui);
     }
 
+    pub(super) fn recording_page(&mut self, ui: &mut egui::Ui) {
+        page_title(ui, "Recording", "Record as long as you want into a single video. You can keep saving clips meanwhile.");
+        self.record_hero(ui);
+        ui.add_space(22.0);
+        self.quality_section(ui);
+        self.record_file_section(ui);
+    }
+
     pub(super) fn audio_page(&mut self, ui: &mut egui::Ui) {
-        page_title(ui, "Audio", "Which sounds go into your clips. Each one has its own volume.");
+        page_title(ui, "Audio", "Which sounds go into your clips and recordings. Each one has its own volume.");
         self.audio_section(ui);
     }
 
@@ -192,40 +222,88 @@ impl SettingsApp {
         }
     }
 
-    /// Tarjeta principal: la tecla para guardar clips, dibujada como una tecla que se toca para cambiar.
+    /// Tarjeta principal: la tecla para guardar clips.
     fn clip_key_hero(&mut self, ui: &mut egui::Ui) {
-        let a = GlobalAction::SaveClip;
+        let (key, secs) = (hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods), fmt_secs(self.cfg.seconds));
+        let about = match self.recording_game() {
+            Some(g) => format!("Recording {g}: press {key} at any time and the last {secs} are saved."),
+            None => format!("Press {key} at any time, even in game, and the last {secs} are saved."),
+        };
+        self.key_hero(ui, GlobalAction::SaveClip, "Your key to save clips", about, |_, _| {});
+    }
+
+    /// Tarjeta principal de Grabación: su tecla, cuánto lleva y un botón que hace lo mismo.
+    fn record_hero(&mut self, ui: &mut egui::Ui) {
+        let elapsed = self.recording_for(ui.ctx());
+        let (vk, mods) = self.cfg.hotkey(GlobalAction::Record);
+        let title = match elapsed {
+            Some(s) => format!("Recording {}", fmt_clock(s)),
+            None => "Your key to record".into(),
+        };
+        let about = if vk == 0 {
+            // La de fábrica se deja libre si ya hacía otra cosa.
+            match GlobalAction::ALL.into_iter().find(|&a| self.cfg.hotkey(a) == (RECORD_VK, 0)) {
+                Some(a) => format!("{} is already your key for “{}”. Pick another one, or use the button.", hotkey_name(RECORD_VK, 0), a.label()),
+                None => "Pick a key to start and stop without leaving the game, or use the button.".into(),
+            }
+        } else if elapsed.is_some() {
+            format!("Press {} again to stop. The video is written as you go: if your PC turns off, it isn't lost.", hotkey_name(vk, mods))
+        } else {
+            format!("Press {0} to start, even in game, and {0} again to stop.", hotkey_name(vk, mods))
+        };
+        self.key_hero(ui, GlobalAction::Record, &title, about, |app, ui| {
+            if !app.main_running {
+                return;
+            }
+            ui.add_space(4.0);
+            let on = elapsed.is_some();
+            // Ancho fijo: al cambiar el texto no se corre.
+            if button_sized(ui, if on { "Stop recording" } else { "Start recording" }, Kind::Secondary, egui::vec2(160.0, 36.0)).clicked() {
+                post_tray(WM_RECORD, !on as usize);
+            }
+        });
+    }
+
+    /// La tecla de un atajo dibujada como una tecla, que se toca para cambiarla, con lo que hace al lado. `more`: lo que va debajo.
+    fn key_hero(&mut self, ui: &mut egui::Ui, a: GlobalAction, title: &str, about: String, more: impl FnOnce(&mut Self, &mut egui::Ui)) {
         let (vk, mods) = self.cfg.hotkey(a);
         let waiting = self.capturing == Some(a);
         hero_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 22.0;
-                let text = if waiting { "Press…".to_string() } else { hotkey_name(vk, mods) };
+                let text = if waiting {
+                    "Press…".to_string()
+                } else if vk == 0 {
+                    "Not set".to_string()
+                } else {
+                    hotkey_name(vk, mods)
+                };
                 if keycap(ui, &text, waiting).on_hover_text("Click to change the key").clicked() {
                     self.start_capture(a);
                 }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     ui.add_space(4.0);
-                    ui.label(RichText::new("Your key to save clips").family(bold()).size(20.0).color(TEXT));
-                    let sub = if waiting {
-                        format!("Press the new key. {CAPTURE_HINT}")
-                    } else {
-                        let (key, secs) = (hotkey_name(vk, mods), fmt_secs(self.cfg.seconds));
-                        match self.recording_game() {
-                            Some(g) => format!("Recording {g}: press {key} at any time and the last {secs} are saved."),
-                            None => format!("Press {key} at any time, even in game, and the last {secs} are saved."),
-                        }
-                    };
+                    ui.label(RichText::new(title).family(bold()).size(20.0).color(TEXT));
+                    let sub = if waiting { format!("Press the new key. {CAPTURE_HINT}") } else { about };
                     ui.add(egui::Label::new(RichText::new(sub).color(MUTED)).wrap());
                     let note = match &self.global_note {
                         Some(n) if !waiting => n.clone(),
                         _ => "Click the key to change it.".to_string(),
                     };
                     ui.label(RichText::new(note).size(12.5).color(MUTED));
+                    more(self, ui);
                 });
             });
         });
+    }
+
+    /// Segundos que lleva la grabación larga, si hay una. Mientras tanto la ventana se repinta una vez por segundo.
+    fn recording_for(&self, ctx: &egui::Context) -> Option<u64> {
+        let since = self.recorder.recording.filter(|_| self.main_running)?;
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        ctx.request_repaint_after(Duration::from_millis(1001 - now.subsec_millis() as u64));
+        Some(now.as_secs().saturating_sub(since))
     }
 
     /// El juego que se está grabando ahora (solo con la grabadora andando y sin pausa).
@@ -263,12 +341,11 @@ impl SettingsApp {
 
     /// Cómo se graba ahora, de un vistazo, con un acceso a cada página.
     fn summary_section(&mut self, ui: &mut egui::Ui) {
-        let res = match self.cfg.resolution {
-            0 => "native resolution".to_string(),
-            r => format!("{r}p"),
+        let video = format!("{} · {}", video_label(self.cfg.video), self.monitor_label());
+        let record = match self.cfg.hotkey(GlobalAction::Record) {
+            (0, _) => "Same quality as your clips · no key set".into(),
+            (vk, mods) => format!("Same quality as your clips · {} starts and stops", hotkey_name(vk, mods)),
         };
-        let monitor = self.monitor_label();
-        let video = format!("{res} · {} fps · {} · {monitor}", self.cfg.fps, self.cfg.codec.label());
         let sounds: Vec<&str> = [(self.cfg.game_audio, "game"), (self.cfg.desktop_audio, "desktop"), (self.cfg.mic_audio, "microphone")]
             .into_iter()
             .filter_map(|(on, n)| on.then_some(n))
@@ -276,7 +353,7 @@ impl SettingsApp {
         let audio = if sounds.is_empty() { "No sound".to_string() } else { format!("Records {}", sounds.join(", ")) };
         section(ui, "Right now", |ui| {
             for (i, (title, value, page)) in
-                [("Video", video, Page::Recording), ("Audio", audio, Page::Audio)].into_iter().enumerate()
+                [("Clips", video, Page::Clips), ("Recording", record, Page::Recording), ("Audio", audio, Page::Audio)].into_iter().enumerate()
             {
                 if i > 0 {
                     divider(ui);
@@ -407,10 +484,11 @@ impl SettingsApp {
 
     /// Con qué se codifica, mientras graba. Si es el procesador, por qué y qué cambia.
     fn encoder_row(&self, ui: &mut egui::Ui) {
-        let Some(d) = self.recorder.device.as_ref().filter(|_| self.main_running && self.cfg.enabled) else { return };
+        let Some(d) = self.recorder.device.as_ref().filter(|_| self.main_running) else { return };
+        const GPU: &str = "Your graphics card captures, scales and compresses the video, so it barely affects your game. The processor only handles the sound and writing the file.";
         let (label, about) = match d {
-            Device::Gpu(Some(v)) => (format!("Graphics card ({v})"), "Your graphics card compresses the video, so recording barely affects your game.".to_string()),
-            Device::Gpu(None) => ("Graphics card".to_string(), "Your graphics card compresses the video, so recording barely affects your game.".to_string()),
+            Device::Gpu(Some(v)) => (format!("Graphics card ({v})"), GPU.to_string()),
+            Device::Gpu(None) => ("Graphics card".to_string(), GPU.to_string()),
             Device::Cpu => {
                 let (p, fps) = (CPU_MAX_SHORT, CPU_MAX_FPS);
                 (
@@ -427,8 +505,8 @@ impl SettingsApp {
         });
     }
 
-    fn video_section(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Video", |ui| {
+    fn length_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Length", |ui| {
             let max = self.cfg.max_seconds();
             let key = hotkey_name(self.cfg.hotkey_vk, self.cfg.hotkey_mods);
             let mut about = format!("How much is saved when you press {key}: the last {}.", fmt_secs(self.cfg.seconds));
@@ -439,60 +517,114 @@ impl SettingsApp {
                 slider_width(ui, 70.0);
                 ui.add(egui::Slider::new(&mut self.cfg.seconds, MIN_SECONDS..=max).step_by(5.0).custom_formatter(|v, _| fmt_secs(v as u32)));
             });
-            divider(ui);
-            let custom = self.custom_quality || !QUALITY.contains(&self.cfg.bitrate_mbps);
-            let about = if custom {
-                "More Mbps, better image and bigger clips. At 1080p and 60 fps, 40 to 60 already looks great; at 1440p or 4K, go for 80 or more."
-            } else {
-                "How sharp the video looks. Higher quality makes bigger clips and lets fewer seconds fit in RAM."
-            };
-            setting(ui, "Quality", about, |ui| {
-                // 0 = "Personalizada": se elige el bitrate a mano.
-                let mut q = if custom { 0 } else { self.cfg.bitrate_mbps };
-                let opts = [(QUALITY[0], "Low"), (QUALITY[1], "Medium"), (QUALITY[2], "High"), (0, "Custom")];
-                if seg(ui, &mut q, &opts) {
-                    self.custom_quality = q == 0;
-                    if q != 0 {
-                        self.cfg.bitrate_mbps = q;
-                    }
+        });
+    }
+
+    /// Cómo se codifica el video. Es la misma para los clips y la grabación larga: va en las dos páginas y lo avisa.
+    fn quality_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Video quality", |ui| {
+            // Siempre un renglón: al cambiar algo se destaca sin correr lo que hay debajo.
+            let (note, col) = match self.quality_changed {
+                None => ("Shared by clips and recordings: changing it changes both.", MUTED),
+                Some(Some(t)) if self.main_running && self.recorder.recording == Some(t) => {
+                    ("Changed for clips and recordings, once this recording ends.", TEXT)
                 }
-                if custom {
-                    slider_width(ui, 90.0);
-                    ui.add(egui::Slider::new(&mut self.cfg.bitrate_mbps, MIN_MBPS..=MAX_MBPS).suffix(" Mbps"));
-                }
-            });
-            // Más calidad, menos segundos entran en la RAM: se recorta en el mismo cuadro.
-            self.cfg.seconds = self.cfg.seconds.min(self.cfg.max_seconds());
-            divider(ui);
-            setting(
-                ui,
-                "Resolution",
-                "Keeps your monitor's shape: if you play stretched, the clip comes out stretched just as you see it. Lower resolution, lighter clips.",
-                |ui| {
-                    let labels = RESOLUTIONS.map(|r| if r == 0 { "Native".to_string() } else { format!("{r}p") });
-                    let opts: Vec<(u32, &str)> = RESOLUTIONS.iter().zip(&labels).map(|(&r, l)| (r, l.as_str())).collect();
-                    seg(ui, &mut self.cfg.resolution, &opts);
-                },
-            );
-            divider(ui);
-            setting(
-                ui,
-                "Frames per second",
-                "60 looks smooth in most games. 120 is smoother in fast games but makes bigger clips; 30 makes the lightest ones.",
-                |ui| {
-                    seg(ui, &mut self.cfg.fps, &[(30, "30"), (60, "60"), (120, "120")]);
-                },
-            );
-            divider(ui);
-            let about = match self.cfg.codec {
-                Codec::H264 => "MP4 video (H.264): plays on any PC, phone, Discord or WhatsApp.",
-                Codec::Hevc => "MP4 video (H.265): the same image in clips a third lighter. Some PCs need “HEVC Video Extensions” (Microsoft Store) to play it, and Discord or WhatsApp may not play it. If your graphics card doesn't support it, it records in H.264.",
+                Some(_) => ("Changed for clips and recordings.", TEXT),
             };
-            setting(ui, "Format", about, |ui| {
-                let opts = [(Codec::H264, Codec::H264.label()), (Codec::Hevc, Codec::Hevc.label())];
-                seg(ui, &mut self.cfg.codec, &opts);
-            });
+            ui.label(RichText::new(note).family(bold()).size(13.0).color(col));
+            divider(ui);
+            let before = self.cfg.video;
+            self.video_rows(ui);
+            if self.cfg.video != before {
+                self.quality_changed = Some(self.recorder.recording);
+                // Más calidad, menos segundos entran en la RAM: se recorta en el mismo cuadro.
+                self.cfg.seconds = self.cfg.seconds.min(self.cfg.max_seconds());
+            }
             self.encoder_row(ui);
+        });
+    }
+
+    /// Las filas que eligen la calidad, la resolución, los cuadros por segundo y el formato.
+    fn video_rows(&mut self, ui: &mut egui::Ui) {
+        const COST: &str = "Higher quality makes bigger files and lets fewer seconds fit in a clip.";
+        let v = &mut self.cfg.video;
+        let by_hand = self.custom_quality || !QUALITY.contains(&v.bitrate_mbps);
+        let about = if by_hand {
+            format!("At 1080p and 60 fps, 40 to 60 Mbps already looks great; at 1440p or 4K, go for 80 or more. {COST}")
+        } else {
+            format!("How sharp the video looks. {COST}")
+        };
+        setting(ui, "Quality", about, |ui| {
+            // 0 = "Personalizada": se elige el bitrate a mano.
+            let mut q = if by_hand { 0 } else { v.bitrate_mbps };
+            let opts = [(QUALITY[0], "Low"), (QUALITY[1], "Medium"), (QUALITY[2], "High"), (0, "Custom")];
+            if seg(ui, &mut q, &opts) {
+                self.custom_quality = q == 0;
+                if q != 0 {
+                    v.bitrate_mbps = q;
+                }
+            }
+            if by_hand {
+                slider_width(ui, 90.0);
+                ui.add(egui::Slider::new(&mut v.bitrate_mbps, MIN_MBPS..=MAX_MBPS).suffix(" Mbps"));
+            }
+        });
+        divider(ui);
+        setting(
+            ui,
+            "Resolution",
+            "Keeps your monitor's shape: if you play stretched, the video comes out stretched just as you see it. Lower resolution, lighter files.",
+            |ui| {
+                let labels = RESOLUTIONS.map(|r| if r == 0 { "Native".to_string() } else { format!("{r}p") });
+                let opts: Vec<(u32, &str)> = RESOLUTIONS.iter().zip(&labels).map(|(&r, l)| (r, l.as_str())).collect();
+                seg(ui, &mut v.resolution, &opts);
+            },
+        );
+        divider(ui);
+        setting(
+            ui,
+            "Frames per second",
+            "60 looks smooth in most games. 120 is smoother in fast games but makes bigger files; 30 makes the lightest ones.",
+            |ui| {
+                seg(ui, &mut v.fps, &[(30, "30"), (60, "60"), (120, "120")]);
+            },
+        );
+        divider(ui);
+        let about = match v.codec {
+            Codec::H264 => "MP4 video (H.264): plays on any PC, phone, Discord or WhatsApp.",
+            Codec::Hevc => "MP4 video (H.265): the same image in files a third lighter. Some PCs need “HEVC Video Extensions” (Microsoft Store) to play it, and Discord or WhatsApp may not play it. If your graphics card doesn't support it, it records in H.264.",
+        };
+        setting(ui, "Format", about, |ui| {
+            let opts = [(Codec::H264, Codec::H264.label()), (Codec::Hevc, Codec::Hevc.label())];
+            seg(ui, &mut v.codec, &opts);
+        });
+    }
+
+    /// Dónde quedan las grabaciones y cuánto ocupan.
+    fn record_file_section(&mut self, ui: &mut egui::Ui) {
+        section(ui, "File", |ui| {
+            let v = self.cfg.video;
+            let hour = (v.codec.bitrate(v.bitrate_mbps) / 8 + AAC_BYTES_PER_SECOND) as f64 * 3600.0;
+            let mut about = String::from("At most, with everything moving: a still screen takes much less.");
+            if let Some(free) = self.free {
+                let left = (free as f64 / hour * 60.0) as u32;
+                let left = if left < 60 { format!("{left} min") } else { format!("{} h", left / 60) };
+                about += &format!(" With {} free on this disk, at least {left} fit. It stops by itself before the disk fills up.", fmt_bytes(free as f64));
+            }
+            setting(ui, "Size", about, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    badge(ui, &format!("Up to {} per hour", fmt_bytes(hour)), TEXT);
+                });
+            });
+            divider(ui);
+            let path = self.cfg.output_dir.display().to_string();
+            setting(ui, "Folder", format!("Recordings are saved with your clips, in the game's folder: {path}"), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    if icon_button(ui, Glyph::Folder, "Open", Kind::Secondary, egui::Vec2::ZERO).clicked() {
+                        open_folder(&self.cfg.output_dir);
+                    }
+                });
+            });
         });
     }
 
@@ -534,8 +666,12 @@ impl SettingsApp {
                 if optional {
                     divider(ui);
                 }
-                setting(ui, a.label(), a.about(), |ui| {
-                    let (vk, mods) = self.cfg.hotkey(a);
+                let (vk, mods) = self.cfg.hotkey(a);
+                let mut about = a.about().to_string();
+                if (vk, mods) == BROWSER_FULLSCREEN {
+                    about += " While Clippy is open, F11 won't put your browser in full screen.";
+                }
+                setting(ui, a.label(), about, |ui| {
                     let capturing = self.capturing == Some(a);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         if optional && vk != 0 && !capturing && button(ui, "Remove", Kind::Ghost).clicked() {
@@ -648,7 +784,7 @@ impl SettingsApp {
             setting(
                 ui,
                 "Sound on save",
-                "Plays a short sound when a clip is saved, so you know it worked without leaving the game. It isn't heard in the clip.",
+                "Plays a short sound when a clip is saved and when a recording starts or stops, so you know it worked without leaving the game. It isn't heard in the video.",
                 |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         toggle(ui, &mut self.cfg.sound_on_save);
@@ -662,7 +798,7 @@ impl SettingsApp {
             setting(
                 ui,
                 "Notification on save",
-                "Shows a Windows notification with each saved clip: click it to open the editor. While you play in full screen, Windows may keep it in the notification center.",
+                "Shows a Windows notification with each saved clip or recording: click it to open the editor. While you play in full screen, Windows may keep it in the notification center.",
                 |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         toggle(ui, &mut self.cfg.notify_on_save);
@@ -671,6 +807,15 @@ impl SettingsApp {
             );
         });
     }
+}
+
+/// Un video en pocas palabras: "1080p · 60 fps · 30 Mbps · H.264".
+fn video_label(v: Video) -> String {
+    let res = match v.resolution {
+        0 => "Native resolution".to_string(),
+        r => format!("{r}p"),
+    };
+    format!("{res} · {} fps · {} Mbps · {}", v.fps, v.bitrate_mbps, v.codec.label())
 }
 
 /// Ajuste de audio: interruptor y volumen (hasta `max` %).

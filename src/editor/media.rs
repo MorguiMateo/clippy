@@ -21,6 +21,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 
 use crate::clipcache::{Wave, WaveBuilder};
+use crate::mp4::{be32, boxes, child, read_moov};
 use crate::mf::{aac_type, frames_at, pcm_sample, pcm_type, sample_bytes, time_of, FRAME_BYTES};
 
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -1483,37 +1484,7 @@ unsafe fn export_reencode(edit: &Edit, probes: &HashMap<PathBuf, Probe>, out: &P
 // --- Índice MP4 (moov/trak/.../stss + stts) -------------------------------------------
 
 fn mp4_keyframes(path: &Path) -> Option<Vec<i64>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut pos = 0u64;
-    // Buscar la caja "moov" entre las de primer nivel sin leer los datos de video.
-    let moov = loop {
-        if pos + 8 > len {
-            return None;
-        }
-        f.seek(SeekFrom::Start(pos)).ok()?;
-        let mut h = [0u8; 16];
-        f.read_exact(&mut h[..8]).ok()?;
-        let mut size = u32::from_be_bytes(h[..4].try_into().ok()?) as u64;
-        let mut header = 8u64;
-        if size == 1 {
-            f.read_exact(&mut h[8..16]).ok()?;
-            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
-            header = 16;
-        } else if size == 0 {
-            size = len - pos;
-        }
-        if size < header {
-            return None;
-        }
-        if &h[4..8] == b"moov" {
-            let mut buf = vec![0u8; (size - header) as usize];
-            f.read_exact(&mut buf).ok()?;
-            break buf;
-        }
-        pos += size;
-    };
+    let moov = read_moov(path)?;
     for trak in boxes(&moov).filter(|(t, _)| t == b"trak").map(|(_, b)| b) {
         let mdia = child(trak, b"mdia")?;
         let hdlr = child(mdia, b"hdlr")?;
@@ -1547,37 +1518,6 @@ fn mp4_keyframes(path: &Path) -> Option<Vec<i64>> {
         return (!keys.is_empty()).then_some(keys);
     }
     None
-}
-
-fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-    std::iter::from_fn(move || {
-        if b.len() < 8 {
-            return None;
-        }
-        let size = u32::from_be_bytes(b[..4].try_into().ok()?) as usize;
-        let typ: [u8; 4] = b[4..8].try_into().ok()?;
-        let (hdr, size) = if size == 1 {
-            (16, u64::from_be_bytes(b.get(8..16)?.try_into().ok()?) as usize)
-        } else if size == 0 {
-            (8, b.len())
-        } else {
-            (8, size)
-        };
-        if size < hdr || size > b.len() {
-            return None;
-        }
-        let body = &b[hdr..size];
-        b = &b[size..];
-        Some((typ, body))
-    })
-}
-
-fn child<'a>(b: &'a [u8], typ: &[u8; 4]) -> Option<&'a [u8]> {
-    boxes(b).find(|(t, _)| t == typ).map(|(_, body)| body)
 }
 
 /// Copia un cuadro NV12 a un búfer compacto de exactamente `w`×`h`.

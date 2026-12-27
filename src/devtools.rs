@@ -1,6 +1,7 @@
 //! Modos de prueba sin ventana (solo con `--features devtools`; no van en el exe publicado).
 //!
-//! - `--test <segundos> <carpeta> [game|desktop|mic|juegos|cursor|resolución]`: graba, guarda un clip y sale. Con
+//! - `--test <segundos> <carpeta> [game|desktop|mic|juegos|cursor|resolución|grabar]`: graba, guarda un clip y sale. Con
+//!   `grabar` hace además una grabación larga; si la corrida anterior en esa carpeta se cortó en el medio, primero la recupera. Con
 //!   `CLIPPY_TEST_ALIGN16=1`, el encoder falla con tamaños que no son múltiplo de 16 (`--test 8 <carpeta> 766`).
 //!   Con `CLIPPY_TEST_LOST=<segundos>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver.
 //!   Con `CLIPPY_TEST_STALL=<segundos>`, pasado ese tiempo la captura se traba (la duplicación se pierde apenas se abre).
@@ -163,7 +164,7 @@ fn set_mode(size: Option<(u32, u32)>) -> windows::Win32::Graphics::Gdi::DISP_CHA
 }
 
 /// La configuración de una prueba de grabación: la de `config.json`, guardando en `dir`, sin el sonido de guardado y con
-/// lo que cambie `scenario` (game|desktop|mic|juegos|cursor|hevc o una resolución).
+/// lo que cambie `scenario` (game|desktop|mic|juegos|cursor|hevc|grabar o una resolución).
 pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::config::Config {
     let mut cfg = crate::config::load();
     cfg.output_dir = dir;
@@ -174,23 +175,32 @@ pub fn test_config(dir: std::path::PathBuf, scenario: Option<&str>) -> crate::co
         Some("mic") => (cfg.game_audio, cfg.desktop_audio, cfg.mic_audio) = (false, false, true),
         Some("juegos") => cfg.capture_mode = crate::config::CaptureMode::GamesOnly,
         Some("cursor") => cfg.cursor = true,
-        Some("hevc") => cfg.codec = crate::config::Codec::Hevc,
+        Some("hevc") => cfg.video.codec = crate::config::Codec::Hevc,
         // Un número: la resolución del clip (lado corto en px).
-        Some(r) if r.parse::<u32>().is_ok() => cfg.resolution = r.parse().unwrap(),
+        Some(r) if r.parse::<u32>().is_ok() => cfg.video.resolution = r.parse().unwrap(),
         _ => {}
     }
     cfg
 }
 
+/// El escenario que además graba de largo.
+pub fn records(scenario: Option<&str>) -> bool {
+    scenario == Some("grabar")
+}
+
 fn test_mode(args: &[String]) -> i32 {
     let wait: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(8);
     let dir = args.get(1).map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let cfg = test_config(dir, args.get(2).map(|s| s.as_str()));
+    let scenario = args.get(2).map(|s| s.as_str());
+    let cfg = test_config(dir, scenario);
+    for p in crate::record::recover(&cfg.output_dir) {
+        println!("grabación recuperada: {}", p.display());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let notify: crate::record::recorder::Notify = Arc::new(move |e| {
         let _ = tx.send(e);
     });
-    let rec = crate::record::recorder::Recorder::start(cfg, notify);
+    let rec = crate::record::recorder::Recorder::start(cfg, records(scenario), notify);
     // Con CLIPPY_TEST_MODE="1280x960", a los 2 s el monitor principal pasa a ese modo como lo haría un juego en
     // pantalla completa (resolución estirada); Windows lo devuelve al guardar el clip o al salir.
     let mode = std::env::var("CLIPPY_TEST_MODE").ok().and_then(|m| m.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
@@ -203,6 +213,13 @@ fn test_mode(args: &[String]) -> i32 {
     if mode.is_some() {
         set_mode(None);
     }
+    // El clip se guarda con la grabación andando; un momento después se la termina, y se espera a los dos.
+    let mut left = 1;
+    if records(scenario) {
+        std::thread::sleep(Duration::from_secs(2));
+        rec.record(false);
+        left += 1;
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
@@ -212,13 +229,27 @@ fn test_mode(args: &[String]) -> i32 {
             Ok(crate::record::recorder::Event::GameHidden(None)) => println!("se ve el juego otra vez"),
             Ok(crate::record::recorder::Event::Saved(p)) => {
                 println!("OK {}", p.display());
-                return 0;
+                left -= 1;
+            }
+            Ok(crate::record::recorder::Event::RecordStarted) => println!("empezó la grabación"),
+            Ok(crate::record::recorder::Event::Recorded { path, stopped }) => {
+                println!("GRABACIÓN {}{}", path.display(), stopped.map_or(String::new(), |w| format!(" (se paró sola: {w})")));
+                left -= 1;
+            }
+            Ok(crate::record::recorder::Event::RecordNote(m)) => println!("aviso: {m}"),
+            Ok(crate::record::recorder::Event::Recovered(_)) => {}
+            Ok(crate::record::recorder::Event::RecordFailed(e)) => {
+                println!("ERROR al grabar: {e}");
+                return 1;
             }
             Ok(crate::record::recorder::Event::SaveFailed(e)) | Ok(crate::record::recorder::Event::Error(e)) => {
                 println!("ERROR {e}");
                 return 1;
             }
             Err(_) => {}
+        }
+        if left == 0 {
+            return 0;
         }
     }
     println!("ERROR timeout");
