@@ -90,7 +90,7 @@ fn watch(plan: &mut Plan, rx: &Receiver<Cmd>, notify: &Notify, record: fn(Plan, 
             }
             Ok(cmd) => {
                 match &cmd {
-                    Cmd::Update(c) => plan.cfg = c.clone(),
+                    Cmd::Update(c) => plan.cfg = (**c).clone(),
                     Cmd::Record(on) => plan.record = *on,
                     Cmd::Save(_) => asked += 1,
                     Cmd::Stop => {}

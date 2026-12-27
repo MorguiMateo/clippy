@@ -702,6 +702,7 @@ pub fn soak(args: &[String]) -> i32 {
                 Event::Recorded { path, stopped: None } => log.push(format!("{t:.0} s: grabación guardada en {}", path.display())),
                 Event::Recorded { stopped: Some(m), .. } | Event::RecordFailed(m) | Event::RecordNote(m) => failed.push(format!("{t:.0} s: grabación: {m}")),
                 Event::Recovered(_) => {}
+                Event::Camera(m) => log.push(format!("{t:.0} s: cámara: {}", m.as_deref().unwrap_or("anda"))),
                 Event::Error(m) => failed.push(format!("{t:.0} s: error de grabación: {m}")),
             }
         }

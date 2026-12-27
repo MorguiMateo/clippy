@@ -2,6 +2,7 @@
 
 mod aac;
 pub mod audio;
+mod camera;
 mod capture;
 pub mod clock;
 mod convert;
@@ -21,5 +22,6 @@ mod track;
 mod watch;
 pub mod recorder;
 
+pub use camera::cameras;
 pub use encoder::{Device, CPU_MAX_FPS, CPU_MAX_SHORT};
 pub use recording::{free_space, recover};

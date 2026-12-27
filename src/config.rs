@@ -141,6 +141,60 @@ impl Video {
     }
 }
 
+/// Cuándo se ve la cámara. Los clips y la grabación larga son el mismo video: va en los dos a la vez.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum CameraWhen {
+    Off,
+    /// Se prende al empezar a grabar y se apaga al parar.
+    Recording,
+    /// Queda prendida mientras se guarden los últimos segundos.
+    Always,
+}
+
+/// La cámara sobre el video: cuándo se muestra, cuál y en qué lugar.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Camera {
+    pub when: CameraWhen,
+    /// Id de Windows; vacío = la primera.
+    pub device: String,
+    /// Alto, en % del alto del video.
+    pub size: u32,
+    /// Lugar en milésimos del espacio que le queda libre: 0 es la izquierda (o arriba) y 1000 la derecha (o abajo). Así una
+    /// esquina sigue siendo la esquina con cualquier tamaño.
+    pub x: u32,
+    pub y: u32,
+}
+
+pub const MIN_CAMERA: u32 = 10;
+pub const MAX_CAMERA: u32 = 50;
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self { when: CameraWhen::Off, device: String::new(), size: 25, x: 1000, y: 1000 }
+    }
+}
+
+impl Camera {
+    /// Alto (px) en un video de `h` de alto.
+    pub fn height(&self, h: u32) -> u32 {
+        h * self.size / 100
+    }
+
+    /// Dónde va en un video de `w` x `h` una cámara con la forma `shape`: (x, y, ancho, alto).
+    pub fn place(&self, (w, h): (u32, u32), shape: (u32, u32)) -> (u32, u32, u32, u32) {
+        let ch = self.height(h);
+        let cw = (ch * shape.0 / shape.1.max(1)).min(w);
+        ((w - cw) * self.x / 1000, (h - ch) * self.y / 1000, cw, ch)
+    }
+
+    fn sanitize(&mut self) {
+        self.size = self.size.clamp(MIN_CAMERA, MAX_CAMERA);
+        self.x = self.x.min(1000);
+        self.y = self.y.min(1000);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(default)]
 pub struct Config {
@@ -153,6 +207,7 @@ pub struct Config {
     /// En config.json va sin anidar.
     #[serde(flatten)]
     pub video: Video,
+    pub camera: Camera,
     /// Audio del juego (el proceso en pantalla completa que se detecta solo, ver `game`).
     pub game_audio: bool,
     pub game_volume: u32,
@@ -243,6 +298,7 @@ impl Default for Config {
             hotkey_vk: 0x78, // F9
             hotkey_mods: 0,
             video: Video::default(),
+            camera: Camera::default(),
             game_audio: true,
             game_volume: 100,
             desktop_audio: true,
@@ -290,6 +346,7 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         self.video.sanitize();
+        self.camera.sanitize();
         self.seconds = self.seconds.clamp(MIN_SECONDS, self.max_seconds());
         self.game_volume = self.game_volume.min(100);
         self.desktop_volume = self.desktop_volume.min(100);

@@ -1,5 +1,6 @@
 //! Conversión BGRA -> NV12 con el procesador de video de la GPU (sin shaders ni CPU).
-//! También endereza monitores verticales, estira la resolución estirada y encaja un monitor de otra forma sin deformarlo.
+//! También endereza monitores verticales, estira la resolución estirada, encaja un monitor de otra forma sin deformarlo y pone
+//! la cámara encima.
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -11,7 +12,9 @@ use windows::Win32::Foundation::{BOOL, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::camera::Layer;
 use super::capture::Frame;
+use crate::log::log;
 
 /// Más que las texturas entre las que se turna la captura.
 const MAX_INPUTS: usize = 8;
@@ -39,6 +42,10 @@ const IN_FLIGHT: usize = 3;
 
 /// Cuadros que pueden esperar en la fila (medio segundo a 60): los que repiten una imagen no ocupan otro lugar del pool.
 const MAX_QUEUE: usize = 30;
+
+/// De qué salió una conversión: la versión de la pantalla (`Capture::version`) y, con la cámara, cuándo llegó su imagen y
+/// dónde va. Si no cambió nada, convertir de nuevo daría lo mismo.
+type Stamp = (u64, Option<(i64, RECT)>);
 
 /// Una imagen convertida del pool, con lo que avisa cuándo la GPU terminó de escribirla.
 struct Slot {
@@ -69,8 +76,10 @@ pub struct Converter {
     /// Crece a medida que hace falta, hasta `pool_size`: con la placa libre alcanzan dos o tres imágenes.
     pool: Vec<Slot>,
     pool_size: usize,
-    /// La última conversión: de qué versión de la imagen (`Capture::version`) y en qué lugar del pool quedó.
-    last: Option<(u64, usize)>,
+    /// La última conversión: de qué salió y en qué lugar del pool quedó.
+    last: Option<(Stamp, usize)>,
+    /// La placa puede poner una imagen encima de otra al convertir.
+    pub layers: bool,
     /// Tamaño del video (para crear el cuadro negro).
     size: (u32, u32),
     /// Cuadro negro del modo "Solo juegos": se crea la primera vez que hace falta.
@@ -123,6 +132,8 @@ impl Converter {
             };
             let en = vdev.CreateVideoProcessorEnumerator(&cd)?;
             let vp = vdev.CreateVideoProcessor(&en, 0)?;
+            let mut caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            let layers = en.GetVideoProcessorCaps(&mut caps).is_ok() && caps.MaxInputStreams >= 2;
 
             // Colores correctos: RGB completo -> YUV BT.709 rango limitado.
             if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
@@ -162,6 +173,7 @@ impl Converter {
                 pool: Vec::new(),
                 pool_size,
                 last: None,
+                layers,
                 size: (w, h),
                 black: None,
                 queue: VecDeque::new(),
@@ -296,15 +308,18 @@ impl Converter {
 
     /// Manda a convertir la imagen actual a una textura del pool, sin esperar a la GPU: `ready` la entrega cuando
     /// termina. Si la placa va atrasada (`IN_FLIGHT` sin terminar), ese cuadro repite la última imagen.
-    /// Si la imagen no cambió desde la última conversión (`version`), vuelve a mandar esa sin convertirla: el escritorio
+    /// Si no cambió nada desde la última conversión (`version`, la cámara), vuelve a mandar esa sin convertirla: el escritorio
     /// quieto o un juego a menos cuadros por segundo que el video no ocupan a la placa en cada cuadro.
-    pub fn convert(&mut self, frame: &Frame, pts: i64, version: u64) -> Result<()> {
+    /// `over`: la cámara y en qué parte del video va.
+    pub fn convert(&mut self, frame: &Frame, pts: i64, version: u64, over: Option<(&Layer, RECT)>) -> Result<()> {
         if self.queue.len() >= MAX_QUEUE {
             return Ok(());
         }
         // La imagen de la última conversión sigue intacta: no se convierte otra encima. Con la placa atrasada o el pool ocupado
         // también se manda de nuevo, y la imagen de ahora se convierte en cuanto haya lugar.
-        let same = self.last.is_some_and(|(v, _)| v == version);
+        let over = over.filter(|_| self.layers);
+        let stamp = (version, over.map(|(l, place)| (l.at, place)));
+        let same = self.last.is_some_and(|(s, _)| s == stamp);
         let free = if same || self.full() { None } else { self.free_slot()? };
         let Some(i) = free else {
             if let Some((_, last)) = self.last {
@@ -313,16 +328,21 @@ impl Converter {
             return Ok(());
         };
         let input = self.input(&frame.tex)?;
+        let camera = over.and_then(|(l, place)| self.layer(l, place));
         self.count += 1;
         let slot = &mut self.pool[i];
         unsafe {
-            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            // La segunda va encima de la primera.
+            let n = 1 + camera.is_some() as usize;
+            let mut streams = [Some(input), camera].map(|view| D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(input)),
+                pInputSurface: ManuallyDrop::new(view),
                 ..Default::default()
-            }];
-            let r = self.vctx.VideoProcessorBlt(&self.vp, &slot.view, 0, &streams);
-            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            });
+            let r = self.vctx.VideoProcessorBlt(&self.vp, &slot.view, 0, &streams[..n]);
+            for s in &mut streams {
+                ManuallyDrop::drop(&mut s.pInputSurface);
+            }
             r?;
             slot.reading = Some(frame.lease.clone());
             match (&self.fence, &mut slot.done) {
@@ -337,8 +357,30 @@ impl Converter {
             self.context.Flush();
         }
         self.queue.push_back((Some(i), pts));
-        self.last = Some((version, i));
+        self.last = Some((stamp, i));
         Ok(())
+    }
+
+    /// Prepara la cámara para ponerla en `place`. Si la placa no puede, el video sigue sin ella.
+    fn layer(&mut self, l: &Layer, place: RECT) -> Option<ID3D11VideoProcessorInputView> {
+        let view = match self.input(&l.tex) {
+            Ok(v) => v,
+            Err(e) => {
+                log(&format!("la placa no puede poner la cámara en el video: {e}"));
+                self.layers = false;
+                return None;
+            }
+        };
+        unsafe {
+            if let Ok(v1) = self.vctx.cast::<ID3D11VideoContext1>() {
+                v1.VideoProcessorSetStreamColorSpace1(&self.vp, 1, l.color);
+            }
+            self.vctx.VideoProcessorSetStreamFrameFormat(&self.vp, 1, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.vctx.VideoProcessorSetStreamAutoProcessingMode(&self.vp, 1, false);
+            self.vctx.VideoProcessorSetStreamSourceRect(&self.vp, 1, true, Some(&l.visible));
+            self.vctx.VideoProcessorSetStreamDestRect(&self.vp, 1, true, Some(&place));
+        }
+        Some(view)
     }
 
     /// El cuadro más viejo de la fila, si ya está escrito. Nunca entrega una imagen a medio convertir: hay encoders

@@ -24,6 +24,9 @@ pub struct Status {
     /// Desde cuándo está grabando de largo (segundos desde 1970).
     #[serde(default)]
     pub recording: Option<u64>,
+    /// Por qué no se ve la cámara que se pidió (se reintenta sola).
+    #[serde(default)]
+    pub camera: Option<String>,
 }
 
 fn file() -> PathBuf {

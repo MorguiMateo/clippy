@@ -9,6 +9,9 @@ Con otra tecla (F11) graba de largo, de un toque al siguiente, en un solo MP4. E
 los clips, con la misma calidad: solo se suma escribirlo en el disco. El archivo se escribe de a partes: si se corta la luz
 o se cierra Clippy de golpe, lo grabado se recupera al volver a abrirlo.
 
+Se le puede sumar la cámara, siempre o solo mientras se graba, en el lugar y del tamaño que se elija. La achica y la pone
+sobre la pantalla la placa, en la misma pasada que convierte el video.
+
 Descarga y novedades en [clpy.vercel.app](https://clpy.vercel.app). Las versiones se publican en
 los [Releases](https://github.com/MorguiMateo/clippy/releases) de este repo, que es donde las busca
 el actualizador automático.
@@ -42,7 +45,7 @@ Solo con `--features devtools`:
 
 | Argumentos | Qué hace |
 | --- | --- |
-| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|grabar\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). `grabar` hace además una grabación larga; si se la mata en el medio, la corrida siguiente en esa carpeta recupera el archivo. Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo; con `CLIPPY_TEST_FREEZE=<seg>`, el hilo de grabación queda colgado para siempre. |
+| `--test <seg> <carpeta> [game\|desktop\|mic\|juegos\|cursor\|hevc\|grabar\|camara\|grabar-camara\|720\|1080\|1440]` | Graba, guarda un clip y sale (imprime el encoder y el juego detectado; `cursor` dibuja el cursor del mouse; `hevc` graba en H.265; un número elige la resolución del clip). `grabar` hace además una grabación larga; si se la mata en el medio, la corrida siguiente en esa carpeta recupera el archivo. `camara` muestra una cámara todo el tiempo y `grabar-camara` solo durante la grabación larga: piden `CLIPPY_TEST_CAMERA=<video>`, un archivo que hace de cámara (cuando termina, es como si se desenchufara), así ninguna prueba prende la de verdad. Con la variable `CLIPPY_CPU_ENCODER=1`, codifica con el procesador como en una placa sin encoder; con `CLIPPY_TEST_LOST=<seg>`, a esos segundos se pierde la placa una vez, como en un reinicio del driver; con `CLIPPY_TEST_STALL=<seg>`, la captura se traba pasado ese tiempo; con `CLIPPY_TEST_FREEZE=<seg>`, el hilo de grabación queda colgado para siempre. |
 | `--test-fullscreen <ancho>x<alto> <seg> [alttab]` | Un juego de mentira en pantalla completa exclusiva (cambia el modo de video, como una resolución estirada); con `alttab`, sale y vuelve cada 6 s. Corré una copia del exe con otro nombre para que cuente como juego. |
 | `--test-soak <minutos> <carpeta> [escenario\|-] [segundos entre clips]` | Graba un rato largo midiéndose a sí misma y deja un informe de rendimiento y fugas (ver [Medir el rendimiento](#medir-el-rendimiento)). |
 | `--test-bench <carpeta> [segundos] [escenarios]` | Corre la grabadora en varias situaciones, una por una (un video, la placa al 100 %, el procesador al 100 %, fallas de la placa), y las compara en una tabla (ver [Benchmarks](#benchmarks)). |
@@ -152,6 +155,8 @@ La primera compilación tarda un par de minutos.
      - `cursor`: el cursor dibujado.
      - `hevc`: H.265.
      - `grabar`: además, una grabación larga.
+     - `camara` y `grabar-camara`: con una cámara simulada (`CLIPPY_TEST_CAMERA=<video>`) todo el tiempo, o solo durante la
+       grabación larga.
      - `720`, `1080` o `1440`: la resolución del clip.
      - `-`: el de fábrica.
    - **Segundos entre clips**: cada cuánto guarda uno (60 si no se dice).
@@ -278,6 +283,7 @@ src/
     recorder.rs    hilo de grabación: captura -> encoder -> buffer -> guardar
     game.rs        qué es "el juego" (ventana en pantalla completa), para video y audio
     cursor.rs      el cursor del mouse sobre la imagen del escritorio (en la GPU, antes de pasarla a NV12)
+    camera.rs      la cámara: se lee en su hilo y se sube a la placa, que la pone en el video (convert.rs)
     recording.rs   la grabación larga: el hilo que escribe el archivo y recuperar las cortadas
     track.rs       la pista de audio de los clips: mezcla los canales y la comprime a AAC (aac.rs) mientras graba
     dma.rs         copia de la imagen por el motor de copia de la placa, para cuando el juego la tiene al 100 %

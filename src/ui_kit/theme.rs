@@ -964,6 +964,49 @@ pub fn keycap(ui: &mut egui::Ui, text: &str, waiting: bool) -> egui::Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Una pantalla en chico (de forma `shape`, ancho / alto) con un recuadro que se arrastra para elegir dónde va algo. `inner`:
+/// qué parte del ancho y del alto ocupa el recuadro. `pos`: su lugar en milésimos del espacio libre (0 a la izquierda o
+/// arriba, 1000 a la derecha o abajo). Cerca de un borde o del centro se acomoda solo.
+pub fn placer(ui: &mut egui::Ui, width: f32, shape: f32, inner: Vec2, label: &str, x: &mut u32, y: &mut u32) -> egui::Response {
+    const SNAP: f32 = 7.0;
+    let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(width, (width / shape).round()), Sense::click_and_drag());
+    let size = rect.size() * inner;
+    let free = rect.size() - size;
+    let at = |x: u32, y: u32| egui::Rect::from_min_size(rect.min + free * egui::vec2(x as f32, y as f32) / 1000.0, size);
+    let held = resp.id.with("held");
+    if let (true, Some(p)) = (resp.is_pointer_button_down_on(), resp.interact_pointer_pos()) {
+        // Se mueve desde donde se lo agarró; si se tocó afuera, va hasta ahí.
+        let now = at(*x, *y);
+        let grab = ui.data_mut(|d| *d.get_temp_mut_or(held, if now.contains(p) { p - now.min } else { size / 2.0 }));
+        let to = p - grab - rect.min;
+        for (v, to, free) in [(&mut *x, to.x, free.x), (&mut *y, to.y, free.y)] {
+            let near = [0.0, free / 2.0, free].into_iter().find(|s| (to - s).abs() <= SNAP).unwrap_or(to);
+            let new = if free > 0.0 { (near / free * 1000.0).round().clamp(0.0, 1000.0) as u32 } else { 0 };
+            if new != *v {
+                *v = new;
+                resp.mark_changed();
+            }
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<Vec2>(held));
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 8.0, BG);
+        p.rect_stroke(rect.shrink(0.5), 8.0, Stroke::new(1.0_f32, BORDER));
+        let r = at(*x, *y);
+        let t = press(ui, &resp);
+        let g = one_line(p, label.to_owned(), FontId::proportional(12.5), r.width() - 8.0);
+        let shapes = vec![
+            Shape::rect_filled(r, 6.0, if resp.hovered() || resp.is_pointer_button_down_on() { CONTROL_HOVER } else { CONTROL }),
+            Shape::rect_stroke(r.shrink(0.5), 6.0, Stroke::new(1.0_f32, WHITE)),
+            Shape::galley(r.center() - g.size() / 2.0, g, TEXT),
+        ];
+        paint_pressed(ui, r.center(), t, PRESS_DEPTH, shapes);
+    }
+    resp.on_hover_cursor(CursorIcon::Grab)
+}
+
 /// Mini logo (azulejo negro con el símbolo de grabación).
 pub fn app_mark(ui: &mut egui::Ui, size: f32) {
     let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());

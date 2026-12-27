@@ -428,6 +428,12 @@ impl App {
                 self.balloon("Couldn't record", &e, true);
             }
             Event::RecordNote(m) => self.balloon("Recording", &m, true),
+            Event::Camera(camera) => {
+                self.set_status(Status { camera: camera.clone(), ..self.status.clone() });
+                if let Some(why) = camera {
+                    self.balloon("The camera isn't in the video", &format!("{why} Everything else keeps recording."), true);
+                }
+            }
             Event::Recovered(p) => {
                 self.balloon("Recording recovered", &format!("Clippy closed before finishing {}. Everything up to then is saved. Click to open it.", stem(&p)), false);
                 self.balloon_clip = Some(p);
