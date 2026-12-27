@@ -850,6 +850,18 @@ impl SettingsApp {
                 });
             }
         });
+        section(ui, "Tracks", |ui| {
+            let about = if self.cfg.separate_audio {
+                "Clips and recordings also keep the game, Discord, music, your microphone and everything else on their own tracks, so you can remove any of them later in the editor. Music means an app like Spotify: what plays in the browser goes with everything else."
+            } else {
+                "Off: all the sound is mixed into one track, and nothing can be removed from it later."
+            };
+            setting(ui, "Separate audio tracks", about, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    toggle(ui, &mut self.cfg.separate_audio);
+                });
+            });
+        });
     }
 
     fn mic_picker(&mut self, ui: &mut egui::Ui) {

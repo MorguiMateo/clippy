@@ -21,11 +21,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
 
 use crate::clipcache::{Wave, WaveBuilder};
-use crate::mp4::{be32, boxes, child, read_moov};
+use crate::mp4::{self, be32, boxes, child, read_moov};
 use crate::mf::{aac_type, frames_at, pcm_sample, pcm_type, sample_bytes, time_of, FRAME_BYTES};
 
 pub const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-pub const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 pub const ANY: u32 = MF_SOURCE_READER_ANY_STREAM.0 as u32;
 pub const SOURCE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 pub const EOS: u32 = MF_SOURCE_READERF_ENDOFSTREAM.0 as u32;
@@ -101,6 +100,9 @@ pub struct Probe {
     pub seq: Vec<u8>,
     /// Formato del audio (tipo, muestras por segundo, canales), si tiene.
     pub audio: Option<(GUID, u32, u32)>,
+    /// Las pistas de sonido que Clippy guardó aparte de la mezcla (juego, Discord...), en el orden del archivo. Vacío
+    /// si tiene una sola.
+    pub parts: Vec<String>,
 }
 
 impl Probe {
@@ -144,7 +146,7 @@ pub fn probe(path: &Path) -> Result<Probe> {
             seq = vec![0u8; n as usize];
             let _ = vt.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut seq, None);
         }
-        let audio = r.GetNativeMediaType(AUDIO, 0).ok().map(|at| {
+        let audio = sounds(&r).first().and_then(|&a| r.GetNativeMediaType(a, 0).ok()).map(|at| {
             (
                 at.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default(),
                 at.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0),
@@ -159,7 +161,19 @@ pub fn probe(path: &Path) -> Result<Probe> {
             subtype: vt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default(),
             seq,
             audio,
+            parts: parts(path),
         })
+    }
+}
+
+/// Los nombres de las pistas que suman la mezcla. En un archivo de otro programa varias pistas pueden ser cualquier
+/// cosa (otro idioma): solo cuentan si la primera es la mezcla de Clippy.
+fn parts(path: &Path) -> Vec<String> {
+    let names = mp4::audio_names(path);
+    if names.first().is_some_and(|n| n == mp4::MIX) {
+        names.into_iter().filter(|n| n != mp4::MIX).collect()
+    } else {
+        Vec::new()
     }
 }
 
@@ -201,6 +215,8 @@ pub struct Clip {
     /// La pieza de la línea de tiempo de la que sale (0 si no sale de una).
     pub id: u64,
     pub path: PathBuf,
+    /// Qué pista de sonido del archivo se oye: 0 = la mezcla (o la única); desde 1, las de `Probe::parts`.
+    pub sound: usize,
     /// Dónde empieza en la línea de tiempo y cuánto dura ahí.
     pub start: i64,
     pub len: i64,
@@ -478,6 +494,7 @@ impl Edit {
     fn plain_audio(&self, parts: &[Clip]) -> bool {
         let same = |a: &Clip, v: &Clip| {
             a.path == v.path
+                && a.sound == 0
                 && (a.start, a.src_in, a.len, a.fade, a.xfade) == (v.start, v.src_in, v.len, (0, 0), (0, 0))
                 && a.speed == 1.0
                 && (a.gain - 1.0).abs() < 0.001
@@ -675,16 +692,30 @@ unsafe fn pcm_stream(w: &IMFSinkWriter) -> Result<u32> {
     Ok(s)
 }
 
-/// Índice real (0, 1, ...) del primer stream de video del lector.
-unsafe fn video_index(r: &IMFSourceReader) -> u32 {
-    for i in 0..8 {
-        if let Ok(t) = r.GetNativeMediaType(i, 0) {
-            if t.GetGUID(&MF_MT_MAJOR_TYPE).ok() == Some(MFMediaType_Video) {
-                return i;
-            }
-        }
+/// Índices reales (0, 1, ...) de los streams de esa clase (`MFMediaType_Video` o `MFMediaType_Audio`) del lector.
+unsafe fn streams(r: &IMFSourceReader, kind: GUID) -> impl Iterator<Item = u32> + '_ {
+    let types = (0..).map_while(|i| r.GetNativeMediaType(i, 0).ok().map(|t| (i, t.GetGUID(&MF_MT_MAJOR_TYPE))));
+    types.filter(move |(_, t)| *t == Ok(kind)).map(|(i, _)| i)
+}
+
+/// Los streams de sonido del lector, en el orden de las pistas del archivo. Windows suele listar las pistas al revés: se
+/// nota en que el video, que es la primera, queda al final.
+unsafe fn sounds(r: &IMFSourceReader) -> Vec<u32> {
+    let mut all: Vec<u32> = streams(r, MFMediaType_Audio).collect();
+    if streams(r, MFMediaType_Video).next() > all.last().copied() {
+        all.reverse();
     }
-    0
+    all
+}
+
+/// Lector del sonido de un archivo ya decodificado (PCM 48 kHz estéreo) y su stream. `sound`: ver `Clip::sound`.
+pub unsafe fn pcm_reader(path: &Path, sound: usize) -> Result<(IMFSourceReader, u32)> {
+    let r = reader(path, false, None, false)?;
+    let stream = sounds(&r).get(sound).copied().ok_or_else(|| anyhow!("sin pista de sonido {sound}"))?;
+    r.SetStreamSelection(ANY, false)?;
+    r.SetStreamSelection(stream, true)?;
+    r.SetCurrentMediaType(stream, None, &pcm_type()?)?;
+    Ok((r, stream))
 }
 
 /// Copia el video de `parts` tal cual. El audio también se copia si es justo el de esas piezas
@@ -693,7 +724,7 @@ unsafe fn export_copy(edit: &Edit, parts: &[Clip], info: &Probe, out: &Path, pro
     let first = reader(&parts[0].path, false, None, false)?;
     let vt = clone_type(&first.GetNativeMediaType(VIDEO, 0)?)?;
     let at = match (info.audio, plain_audio) {
-        (Some(_), true) => Some(clone_type(&first.GetNativeMediaType(AUDIO, 0)?)?),
+        (Some(_), true) => sounds(&first).first().map(|&a| clone_type(&first.GetNativeMediaType(a, 0)?)).transpose()?,
         _ => None,
     };
     drop(first);
@@ -718,9 +749,13 @@ unsafe fn export_copy(edit: &Edit, parts: &[Clip], info: &Probe, out: &Path, pro
     let mut done = 0i64;
     for seg in parts {
         let r = reader(&seg.path, false, None, false)?;
-        let vidx = video_index(&r);
-        if a_s.is_none() {
-            let _ = r.SetStreamSelection(AUDIO, false);
+        let vidx = streams(&r, MFMediaType_Video).next().unwrap_or(0);
+        // De las pistas de sonido, solo la primera (la mezcla).
+        let sound = sounds(&r).first().copied().filter(|_| a_s.is_some());
+        r.SetStreamSelection(ANY, false)?;
+        r.SetStreamSelection(VIDEO, true)?;
+        if let Some(s) = sound {
+            r.SetStreamSelection(s, true)?;
         }
         // Ubicar el fotograma clave donde arranca la parte y volver a posicionarse ahí,
         // así el audio también empieza en ese punto (si no, arrancaría unos ms más tarde).
@@ -818,6 +853,7 @@ unsafe fn export_copy(edit: &Edit, parts: &[Clip], info: &Probe, out: &Path, pro
 /// Audio de un archivo decodificado en orden (PCM 48 kHz estéreo).
 struct Pcm {
     r: IMFSourceReader,
+    stream: u32,
     /// Muestras (izquierda, derecha, ...) desde el cuadro de audio `at` del archivo.
     buf: Vec<i16>,
     at: i64,
@@ -825,13 +861,10 @@ struct Pcm {
 }
 
 impl Pcm {
-    unsafe fn open(path: &Path, from: i64) -> Result<Pcm> {
-        let r = reader(path, false, None, false)?;
-        r.SetStreamSelection(ANY, false)?;
-        r.SetStreamSelection(AUDIO, true)?;
-        r.SetCurrentMediaType(AUDIO, None, &pcm_type()?)?;
+    unsafe fn open(path: &Path, sound: usize, from: i64) -> Result<Pcm> {
+        let (r, stream) = pcm_reader(path, sound)?;
         seek(&r, from)?;
-        Ok(Pcm { r, buf: Vec::new(), at: frames_at(from), eos: false })
+        Ok(Pcm { r, stream, buf: Vec::new(), at: frames_at(from), eos: false })
     }
 
     /// Suma a `out` (estéreo) el audio del archivo desde el cuadro `from` (puede caer entre dos), avanzando
@@ -843,7 +876,7 @@ impl Pcm {
         let last = (from + n as f64 * speed).floor() as i64;
         while !self.eos && self.at + self.buf.len() as i64 / 2 < last + 2 {
             let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-            if self.r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
+            if self.r.ReadSample(self.stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() {
                 self.eos = true;
                 break;
             }
@@ -916,7 +949,7 @@ impl Mixer {
                 }
                 let (lo, hi) = (f.max(a), (f + n).min(b));
                 if pcm.is_none() {
-                    match Pcm::open(&c.path, c.src_at(c.start + time_of(lo - a))) {
+                    match Pcm::open(&c.path, c.sound, c.src_at(c.start + time_of(lo - a))) {
                         Ok(p) => *pcm = Some(p),
                         Err(e) => {
                             crate::log::log(&format!("exportar: sin audio de {} ({e:?})", c.name()));
@@ -940,17 +973,14 @@ impl Mixer {
     }
 }
 
-/// Forma de onda del audio del archivo (decodifica solo el audio, una vez; después va a la caché).
-pub fn waveform(path: &Path) -> Result<Wave> {
+/// Forma de onda de una pista de sonido del archivo (la decodifica entera, una vez; después va a la caché).
+pub fn waveform(path: &Path, sound: usize) -> Result<Wave> {
     unsafe {
-        let r = reader(path, false, None, false)?;
-        r.SetStreamSelection(ANY, false)?;
-        r.SetStreamSelection(AUDIO, true)?;
-        r.SetCurrentMediaType(AUDIO, None, &pcm_type()?)?;
+        let (r, stream) = pcm_reader(path, sound)?;
         let mut w = WaveBuilder::new();
         loop {
             let (mut flags, mut ts, mut s) = (0u32, 0i64, None);
-            r.ReadSample(AUDIO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
+            r.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s))?;
             if let Some(s) = s {
                 // Rellenar huecos (por ejemplo si el audio empieza más tarde).
                 w.pad_to_time(ts);

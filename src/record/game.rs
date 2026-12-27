@@ -8,9 +8,6 @@ use windows::core::{w, HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -19,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsZoomed, WDA_NONE,
 };
+
+use super::apps::processes;
 
 /// Programas fuera de la carpeta de Windows que pueden estar en pantalla completa sin ser juegos (en minúsculas,
 /// sin ".exe"). Los de adentro (explorador, consolas, menú Inicio, pantalla de bloqueo) no hace falta listarlos.
@@ -302,25 +301,7 @@ fn alive(p: &Proc) -> bool {
 
 /// Nombre del ejecutable ("juego.exe") del proceso `pid`, buscándolo en la lista de procesos. None si ya no está.
 fn exe_name(pid: u32) -> Option<String> {
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = None;
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                if e.th32ProcessID == pid {
-                    let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-                    found = Some(String::from_utf16_lossy(&e.szExeFile[..n]));
-                    break;
-                }
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        found
-    }
+    processes().into_iter().find(|p| p.pid == pid).map(|p| p.exe)
 }
 
 /// (PID, ventana) de la ventana activa si ocupa todo su monitor. El escritorio, las ventanas normales y las

@@ -90,6 +90,8 @@ struct EditorApp {
     ratio: Option<media::Ratio>,
     next_id: u64,
     selected: Option<u64>,
+    /// La pista de sonido elegida dentro de esa pieza, si su sonido está separado (ver `selected_part`).
+    part: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 
@@ -234,6 +236,7 @@ impl EditorApp {
             ratio: None,
             next_id: 2,
             selected: None,
+            part: None,
             undo: Vec::new(),
             redo: Vec::new(),
             clock: Clock::new(),
@@ -354,6 +357,7 @@ impl EditorApp {
             Act::Marker => self.toggle_marker(),
             Act::MuteClip => self.toggle_mute_selected(),
             Act::Link => self.toggle_link(),
+            Act::Separate => self.toggle_separate(),
             Act::Magnet => {
                 self.prefs.magnet = !self.prefs.magnet;
                 self.prefs.save();
@@ -460,6 +464,7 @@ impl EditorApp {
     fn guide(&self, ui: &mut egui::Ui) {
         let k = |a: Act| shortcuts::short(&self.prefs.keys, a);
         let (magnet, freeze, marker) = (k(Act::Magnet), k(Act::Freeze), k(Act::Marker));
+        let (separate, delete) = (k(Act::Separate), k(Act::Delete));
         let topics = [
             (
                 "Library",
@@ -481,8 +486,12 @@ impl EditorApp {
                 format!("On ({magnet}), the clips on each track stay stuck one after another. Off, they stay where you drop them and, if they overlap, they crossfade."),
             ),
             (
+                "Separate audio tracks",
+                format!("{separate} splits a clip's sound into the tracks Clippy saved: the game, Discord, music, microphone and everything else. Click one and press {delete} to remove only that one; the video file doesn't change. Clips saved with a single audio track can't be separated."),
+            ),
+            (
                 "Right-click a clip",
-                "Split, duplicate, freeze the frame, change the speed, rotate, mirror or crop the picture, mute, unlink the audio and delete."
+                "Split, duplicate, freeze the frame, change the speed, rotate, mirror or crop the picture, mute, unlink or separate the audio and delete."
                 .to_string(),
             ),
             (

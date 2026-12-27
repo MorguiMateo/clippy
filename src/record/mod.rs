@@ -1,6 +1,7 @@
 //! Grabación: captura de pantalla y audio, codificación en la GPU, buffer en RAM y guardado de clips.
 
 mod aac;
+mod apps;
 pub mod audio;
 mod camera;
 mod capture;
@@ -13,6 +14,8 @@ mod game;
 mod mux;
 pub mod screen;
 mod hook;
+#[cfg(feature = "devtools")]
+pub mod sounds;
 #[cfg(feature = "devtools")]
 pub use hook::test as test_hook;
 #[cfg(feature = "devtools")]

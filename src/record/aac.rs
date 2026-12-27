@@ -17,8 +17,6 @@ pub struct Aac {
     mft: IMFTransform,
     /// Donde el encoder escribe cada paquete (se reusa).
     out: IMFMediaBuffer,
-    /// El tipo de salida (con el `AudioSpecificConfig`), para escribir la pista tal cual en el MP4.
-    pub type_blob: Vec<u8>,
     /// Dónde va el próximo paquete si el encoder no le pone marca de tiempo (100 ns).
     next: Option<i64>,
 }
@@ -33,15 +31,12 @@ impl Aac {
             // Lo mismo que le pedía el Sink Writer: PCM de Clippy a la entrada, AAC de 192 kbps a la salida.
             mft.SetInputType(0, &mf::pcm_type()?, 0)?;
             mft.SetOutputType(0, &mf::aac_type()?, 0)?;
-            let cur = mft.GetOutputCurrentType(0)?;
-            let mut type_blob = vec![0u8; MFGetAttributesAsBlobSize(&cur)? as usize];
-            MFGetAttributesAsBlob(&cur, &mut type_blob)?;
             let info = mft.GetOutputStreamInfo(0)?;
             // El encoder de Windows no da sus muestras: se le presta un buffer del tamaño que pide.
             let out = MFCreateMemoryBuffer(info.cbSize.max(8192))?;
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            Ok(Self { mft, out, type_blob, next: None })
+            Ok(Self { mft, out, next: None })
         }
     }
 

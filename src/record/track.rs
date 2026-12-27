@@ -1,5 +1,5 @@
-//! La pista de audio de los clips, armada mientras se graba: mezcla juego, micrófono y escritorio con sus volúmenes,
-//! la comprime a AAC y guarda los paquetes en un buffer que se recorta igual que el del video. Guardar un clip solo
+//! Una pista de audio, armada mientras se graba: la mezcla de juego, micrófono y escritorio con sus volúmenes o una sola
+//! de esas cosas (ver `Stem`). La comprime a AAC y guarda los paquetes en un buffer que se recorta igual que el del video. Guardar un clip solo
 //! copia paquetes (antes se mezclaba y comprimía todo el PCM del clip al guardar: más tiempo, procesador y RAM).
 //!
 //! La mezcla va `LAG` detrás del presente: el audio de cada captura llega hasta ~40 ms tarde (paquetes de 10 ms más una
@@ -12,11 +12,39 @@ use std::collections::VecDeque;
 use anyhow::Result;
 
 use super::aac::{Aac, AAC_FRAME};
-use super::audio::AudioBuf;
+use super::audio::{Align, AudioBuf};
 use super::encoder::{Bytes, Packet};
 use crate::clipcache::{Wave, WaveBuilder, WAVE_BUCKET};
 use crate::log::log;
 use crate::mf::{frames_at, time_of, RATE};
+use crate::mp4::SILENCE;
+
+/// Qué lleva una pista.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stem {
+    /// Todo junto. Es la primera del archivo: la única que suena donde no se puede elegir.
+    Mix,
+    Game,
+    Discord,
+    Music,
+    Mic,
+    /// Lo que queda del escritorio sin Discord ni la música.
+    Other,
+}
+
+impl Stem {
+    /// Cómo se llama en el archivo y en el editor.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stem::Mix => crate::mp4::MIX,
+            Stem::Game => "Game",
+            Stem::Discord => "Discord",
+            Stem::Music => "Music",
+            Stem::Mic => "Microphone",
+            Stem::Other => "Other",
+        }
+    }
+}
 
 /// Cuánto detrás del presente va la mezcla (frames): lo que puede tardar en llegar el audio de una captura.
 pub const LAG: i64 = RATE / 4;
@@ -32,17 +60,26 @@ const PER: i64 = frames_at(WAVE_BUCKET);
 /// estado que el de la pista (sus primeros paquetes, que salen distintos, se tiran).
 const HISTORY: i64 = 8 * AAC_FRAME as i64;
 
-/// Un canal que entra a la mezcla (None: apagado).
+/// Paquetes seguidos en silencio desde los que ya no se usa el encoder: cada uno pasa a ser `SILENCE`, que casi no ocupa.
+/// Así una pista donde no suena nada (Discord cerrado) no gasta procesador ni disco.
+const DOZE: u32 = 4;
+/// Cuántos paquetes tarda el encoder en entregar uno.
+const DELAY: i64 = 2;
+/// Hasta acá (de 32767) es silencio: el redondeo de restarle al escritorio Discord y la música.
+const HUSH: u16 = 8;
+
+/// Un canal que entra a la mezcla.
 pub struct Input<'a> {
     pub buf: &'a AudioBuf,
     pub gain: f32,
+    /// Si se resta del primer canal en vez de sumarse: dónde está ahí.
+    pub minus: Option<&'a Align>,
     /// Si se le silencian los avisos de "clip guardado" (el canal escritorio).
     pub masked: bool,
 }
 
 /// Lo que se lleva un clip de la pista.
 pub struct Clip {
-    pub type_blob: Vec<u8>,
     pub packets: Vec<Packet>,
     pub wave: Wave,
     /// Lo que falta comprimir hasta el final del video (se hace en el hilo que guarda, con `complete`).
@@ -70,6 +107,10 @@ pub struct Track {
     packets: VecDeque<Packet>,
     /// Paquetes del final que todavía no se juntaron en un bloque.
     loose: usize,
+    /// El sonido del próximo paquete, todavía sin completar.
+    cell: Vec<i16>,
+    /// Paquetes seguidos en silencio.
+    quiet: u32,
     /// Forma de onda de la mezcla: un valor (pico, RMS) cada `PER` frames desde `start`.
     wave: WaveBuilder,
     start: i64,
@@ -92,6 +133,9 @@ impl Track {
             pos,
             packets: VecDeque::new(),
             loose: 0,
+            cell: Vec::with_capacity(AAC_FRAME * 2),
+            // Mientras no suene nada, silencio desde el primer paquete.
+            quiet: DOZE,
             wave: WaveBuilder::new(),
             start: pos,
             buckets: VecDeque::new(),
@@ -115,17 +159,20 @@ impl Track {
 
     /// Mezcla y comprime hasta el frame `to`, en tramos de un paquete AAC. `masks`: dónde sonó el aviso de guardado
     /// (100 ns, en orden).
-    pub fn advance(&mut self, to: i64, inputs: &[Option<Input>], masks: &[(i64, i64)]) -> Result<()> {
+    pub fn advance(&mut self, to: i64, inputs: &[Input], masks: &[(i64, i64)]) -> Result<()> {
         while self.pos < to {
-            let n = ((to - self.pos) as usize).min(AAC_FRAME);
+            let n = ((to - self.pos) as usize).min(AAC_FRAME - self.cell.len() / 2);
             mix(&mut self.mix[..n * 2], self.pos, inputs, masks, &mut self.pcm);
-            self.aac.encode(&self.pcm, time_of(self.pos), &mut self.out)?;
+            self.cell.extend(&self.pcm);
             for c in self.pcm.as_chunks::<2>().0 {
                 self.wave.push(c[0], c[1]);
             }
             self.buckets.extend(self.wave.take());
             self.history.extend(&self.pcm);
             self.pos += n as i64;
+            if self.cell.len() == AAC_FRAME * 2 {
+                self.encode_cell()?;
+            }
         }
         // Se suelta de a paquetes enteros, así `history_at` queda en el borde de uno.
         while self.pos - self.history_at >= HISTORY + AAC_FRAME as i64 {
@@ -140,6 +187,32 @@ impl Track {
             Bytes::seal(self.packets.range_mut(from..from + SEAL).collect());
             self.loose -= SEAL;
         }
+        Ok(())
+    }
+
+    /// Comprime el paquete completo (termina en `pos`). Después de un rato en silencio deja de usar el encoder; cuando vuelve a
+    /// sonar algo, le da antes los últimos paquetes, para que el empalme salga como si nunca hubiera parado.
+    fn encode_cell(&mut self) -> Result<()> {
+        let n = AAC_FRAME as i64;
+        let at = self.pos - n;
+        let asleep = self.quiet > DOZE;
+        self.quiet = if silent(&self.cell) { self.quiet + 1 } else { 0 };
+        if self.quiet > DOZE {
+            self.out.push(silence(time_of(at - DELAY * n)));
+        } else {
+            if asleep {
+                for k in (1..=DELAY).rev() {
+                    self.aac.encode(&vec![0; AAC_FRAME * 2], time_of(at - k * n), &mut self.out)?;
+                }
+            }
+            self.aac.encode(&self.cell, time_of(at), &mut self.out)?;
+            if asleep {
+                // Los que le habían quedado adentro ya salieron como silencio.
+                let next = time_of(at - DELAY * n) - time_of(n) / 2;
+                self.out.retain(|p| p.pts >= next);
+            }
+        }
+        self.cell.clear();
         Ok(())
     }
 
@@ -158,7 +231,7 @@ impl Track {
     /// el primero que no arranca antes de `from` (como mucho un paquete, 21 ms, después) y comparten los bloques del
     /// buffer, sin copiar el audio. Lo que la pista todavía no mezcló se mezcla acá con lo que ya llegó, sin tocar la
     /// pista, y queda para comprimir en `Clip::complete`.
-    pub fn clip(&self, from: i64, to: i64, inputs: &[Option<Input>], masks: &[(i64, i64)]) -> Option<Clip> {
+    pub fn clip(&self, from: i64, to: i64, inputs: &[Input], masks: &[(i64, i64)]) -> Option<Clip> {
         let first = self.packets.partition_point(|p| p.pts < from);
         let last = self.packets.partition_point(|p| p.pts < to);
         let packets: Vec<Packet> = self.packets.range(first..last).cloned().collect();
@@ -188,7 +261,7 @@ impl Track {
         let have = self.buckets.iter().chain(&tail_buckets).skip(h0).take(h1.saturating_sub(h0));
         let wave = std::iter::repeat_n((0, 0), pad as usize).chain(have.copied()).collect();
         let tail = Tail { pcm, at: self.history_at, splice, from, to };
-        Some(Clip { type_blob: self.aac.type_blob.clone(), packets, wave, tail: Some(tail) })
+        Some(Clip { packets, wave, tail: Some(tail) })
     }
 
     /// Memoria que ocupan los paquetes (bytes), para medir el rendimiento.
@@ -214,12 +287,17 @@ impl Clip {
 
 impl Tail {
     fn encode(self) -> Result<Vec<Packet>> {
-        let mut aac = Aac::new()?;
         let mut out = Vec::new();
-        for (i, c) in self.pcm.chunks(AAC_FRAME * 2).enumerate() {
-            aac.encode(c, time_of(self.at + (i * AAC_FRAME) as i64), &mut out)?;
+        let cells = self.pcm.chunks(AAC_FRAME * 2).enumerate().map(|(i, c)| (time_of(self.at + (i * AAC_FRAME) as i64), c));
+        if silent(&self.pcm) {
+            out.extend(cells.map(|(pts, _)| silence(pts)));
+        } else {
+            let mut aac = Aac::new()?;
+            for (t, c) in cells {
+                aac.encode(c, t, &mut out)?;
+            }
+            aac.drain(&mut out)?;
         }
-        aac.drain(&mut out)?;
         // Los paquetes de los dos encoders caen en los mismos tramos (salvo redondeo de la marca): la cola arranca en el
         // que sigue al último de la pista, sin hueco ni solapamiento.
         let half = time_of(AAC_FRAME as i64) / 2;
@@ -229,25 +307,70 @@ impl Tail {
     }
 }
 
+fn silent(pcm: &[i16]) -> bool {
+    pcm.iter().all(|v| v.unsigned_abs() <= HUSH)
+}
+
+/// Un paquete en silencio.
+fn silence(pts: i64) -> Packet {
+    Packet { data: Bytes::own(SILENCE.to_vec()), pts, key: true }
+}
+
+/// Desde qué pico (de 32767) Windows le baja el volumen a lo que suena junto para que no se pase: lo deja en 0,985.
+const LIMIT: f32 = 0.97 * 32767.0;
+/// Cada cuántos frames se mira cuánto lo bajó.
+const LIMIT_STEP: usize = 120;
+
+/// Le resta a `all` lo de `part` (estéreo intercalado, los dos). Con `limited`, Windows pudo bajar `all` y `part` no: se resta
+/// con el volumen que tiene ahí.
+fn subtract(all: &mut [f32], part: &[f32], limited: bool) {
+    for (y, x) in all.chunks_mut(LIMIT_STEP * 2).zip(part.chunks(LIMIT_STEP * 2)) {
+        let mut g = 1.0;
+        if limited {
+            // El volumen con el que más se parecen, mirando lo que cambia de una muestra a la siguiente: los graves de otro
+            // programa no confunden.
+            let (mut xy, mut xx) = (0.0, 1.0);
+            for i in 2..y.len() {
+                let (dy, dx) = (y[i] - y[i - 2], x[i] - x[i - 2]);
+                xy += dy * dx;
+                xx += dx * dx;
+            }
+            g = (xy / xx).clamp(0.0, 1.0);
+        }
+        y.iter_mut().zip(x).for_each(|(y, x)| *y -= x * g);
+    }
+}
+
 /// Mezcla en `mix` (estéreo intercalado desde el frame `from`) los canales con sus volúmenes y la deja en `pcm` como
 /// 16 bits. `masks`: dónde sonó el aviso de guardado (100 ns, en orden).
-fn mix(mix: &mut [f32], from: i64, inputs: &[Option<Input>], masks: &[(i64, i64)], pcm: &mut Vec<i16>) {
+fn mix(mix: &mut [f32], from: i64, inputs: &[Input], masks: &[(i64, i64)], pcm: &mut Vec<i16>) {
     let to = from + (mix.len() / 2) as i64;
     mix.fill(0.0);
     let at = |f: i64| ((f - from) * 2) as usize;
-    for i in inputs.iter().flatten() {
+    let mut part = Vec::new();
+    for i in inputs {
+        let mut add = |a: i64, b: i64| match i.minus {
+            Some(align) => {
+                part.resize(mix.len(), 0.0);
+                align.spans(a, b).for_each(|(a, b, shift)| i.buf.mix_into(&mut part[at(a)..at(b)], a - shift, i.gain));
+            }
+            None => i.buf.mix_into(&mut mix[at(a)..at(b)], a, i.gain),
+        };
         if !i.masked {
-            i.buf.mix_into(mix, from, i.gain);
+            add(from, to);
             continue;
         }
         // Solo los tramos donde no sonó el aviso.
         let mut a = from;
         for (m0, m1) in masks.iter().map(|&(m0, m1)| (frames_at(m0).clamp(from, to), frames_at(m1).clamp(from, to))).chain([(to, to)]) {
             if m0 > a {
-                i.buf.mix_into(&mut mix[at(a)..at(m0)], a, i.gain);
+                add(a, m0);
             }
             a = a.max(m1);
         }
+    }
+    if part.iter().any(|x| *x != 0.0) {
+        subtract(mix, &part, inputs[0].buf.peak(from - LAG, to) >= LIMIT);
     }
     pcm.clear();
     pcm.extend(mix.iter().map(|x| x.clamp(i16::MIN as f32, i16::MAX as f32) as i16));

@@ -251,6 +251,8 @@ pub enum Glyph {
     Magnet,
     /// Cuadro de video sobre una onda (separar o unir el audio y el video).
     Detach,
+    /// Tres renglones con un tramo cada uno (separar el sonido en sus pistas).
+    Lanes,
     /// Flecha en círculo (girar la imagen).
     Rotate,
     /// Dos triángulos enfrentados (espejar la imagen).
@@ -344,6 +346,11 @@ fn glyph_shapes(g: Glyph, c: Pos2, col: Color32) -> Vec<Shape> {
         Glyph::Detach => vec![
             Shape::rect_stroke(Rect::from_min_max(p(-1.0, -0.95), p(1.0, -0.15)), 1.5, st),
             Shape::line(vec![p(-1.0, 0.6), p(-0.6, 0.3), p(-0.2, 0.9), p(0.2, 0.3), p(0.6, 0.9), p(1.0, 0.6)], st),
+        ],
+        Glyph::Lanes => vec![
+            Shape::line_segment([p(-1.0, -0.75), p(0.3, -0.75)], st),
+            Shape::line_segment([p(-0.4, 0.0), p(1.0, 0.0)], st),
+            Shape::line_segment([p(-1.0, 0.75), p(-0.1, 0.75)], st),
         ],
         Glyph::Rotate => {
             // Arco en el sentido del reloj que termina en punta.

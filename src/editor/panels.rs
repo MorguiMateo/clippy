@@ -27,6 +27,8 @@ const RULER_H: f32 = 26.0;
 const LANE_GAP: f32 = 6.0;
 /// Alto mínimo de una pista al arrastrar el borde entre las de video y las de audio.
 const LANE_MIN: f32 = 32.0;
+/// Alto mínimo de cada renglón de una pista con el sonido separado: entra su nombre.
+const LINE_MIN: f32 = 18.0;
 
 /// Lugar debajo de las pistas para la barra de desplazamiento.
 const SCROLLBAR_H: f32 = 12.0;
@@ -76,14 +78,18 @@ pub(super) enum Menu {
     Ruler(i64),
 }
 
+/// Por qué el sonido de un clip no se puede separar.
+pub(super) const ONE_TRACK: &str = "This clip was saved with a single audio track, so it can't be separated. Clippy keeps the game, Discord, music and microphone apart in new clips when more than one of them is heard.";
+
 /// Medio ancho de un marcador en la regla (también lo que se puede errar al tocarlo).
 const MARKER_W: f32 = 6.0;
 
 /// Una pieza en la línea de tiempo: de `a` a `b` en x, dentro de la franja `row` de su pista. En una pista de
 /// video se ven las miniaturas; en una de audio, la forma de onda. Devuelve las miniaturas de los cuadros
 /// visibles que todavía no llegaron (esos cuadros quedan vacíos hasta que llegan), para pedirlas primero.
+/// `part`: la pista de sonido elegida, si la pieza lo tiene separado.
 #[allow(clippy::too_many_arguments)]
-fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, (a, b): (f32, f32), row: Rect, video: bool, pps: f32, selected: bool, alpha: f32, xfade: (i64, i64)) -> Vec<usize> {
+fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, (a, b): (f32, f32), row: Rect, video: bool, pps: f32, selected: bool, part: Option<usize>, alpha: f32, xfade: (i64, i64)) -> Vec<usize> {
     let r = Rect::from_min_max(Pos2::new(a + 1.0, row.top()), Pos2::new(b - 1.0, row.bottom()));
     painter.rect_filled(r, 6.0, (if video { TRACK_VIDEO } else { TRACK_AUDIO }).gamma_multiply(alpha));
     let mut missing = Vec::new();
@@ -108,8 +114,10 @@ fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, 
                 None => missing.push(i),
             }
         }
+    } else if let Some(parts) = &p.parts {
+        draw_parts(painter, p, parts, info, r, pps, alpha);
     } else {
-        draw_wave(painter, p, info, r, pps, alpha);
+        draw_wave(painter, p, info, 0, r, pps, alpha);
     }
     // Fundidos a negro (o a silencio): lo que todavía no se ve o no se oye, oscuro sobre la curva.
     for (out, fade, crossed) in [(false, p.fade_in, xfade.0 > 0), (true, p.fade_out, xfade.1 > 0)] {
@@ -137,8 +145,9 @@ fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, 
         painter.with_clip_rect(r.intersect(painter.clip_rect())).add(Shape::mesh(mesh));
         painter.add(Shape::line(pts, Stroke::new(1.0_f32, WHITE.gamma_multiply(0.8 * alpha))));
     }
-    // Etiqueta: en la imagen, y en el sonido solo si va suelto (si no, ya la tiene su pareja).
-    if (video || p.link == 0) && r.width() > 70.0 && r.height() >= 22.0 {
+    // Etiqueta: en la imagen, y en el sonido solo si va suelto (si no, ya la tiene su pareja) y sin separar
+    // (cada pista muestra su nombre).
+    if (video || (p.link == 0 && p.parts.is_none())) && r.width() > 70.0 && r.height() >= 22.0 {
         let how = if p.still() { "  ·  frozen".to_string() } else if p.speed != 1.0 { format!("  ·  {}", fmt_speed(p.speed)) } else { String::new() };
         let label = format!("{}  ·  {}{how}", library::pretty_name(&p.path), fmt_len(p.len));
         let g = one_line(painter, label, FontId::proportional(11.5), r.width() - 22.0);
@@ -158,7 +167,47 @@ fn draw_piece(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, 
     } else {
         painter.rect_stroke(r, 6.0, Stroke::new(1.0_f32, LINE));
     }
+    if let Some(k) = p.parts.as_ref().and_then(|parts| parts.iter().position(|&x| Some(x) == part)) {
+        painter.rect_stroke(line_rect(r, p, k), 4.0, Stroke::new(2.0_f32, WHITE));
+    }
     missing
+}
+
+/// El renglón `k` de una pieza con el sonido separado, dibujada en `r`.
+fn line_rect(r: Rect, p: &Piece, k: usize) -> Rect {
+    let h = r.height() / p.parts.as_ref().map_or(1, |v| v.len().max(1)) as f32;
+    Rect::from_min_size(Pos2::new(r.left(), r.top() + h * k as f32), egui::vec2(r.width(), h))
+}
+
+/// La pista de sonido que hay a la altura `y` de una pieza que ocupa la franja `row`, si lo tiene separado.
+fn part_at(p: &Piece, row: Rangef, y: f32) -> Option<usize> {
+    let parts = p.parts.as_ref()?;
+    let k = ((y - row.min) / row.span() * parts.len() as f32).max(0.0) as usize;
+    parts.get(k).or(parts.last()).copied()
+}
+
+/// El sonido separado de la pieza en `r`: un renglón por pista, con su forma de onda y su nombre.
+fn draw_parts(painter: &egui::Painter, p: &Piece, parts: &[usize], info: Option<&library::Info>, r: Rect, pps: f32, alpha: f32) {
+    let clip = painter.with_clip_rect(r.shrink(1.0).intersect(painter.clip_rect()));
+    if parts.is_empty() {
+        clip.text(Pos2::new(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, "No audio tracks left", FontId::proportional(11.5), MUTED);
+        return;
+    }
+    let names = info.and_then(|i| i.probe.as_ref()).map_or(&[][..], |pr| &pr.parts);
+    for (k, &part) in parts.iter().enumerate() {
+        let line = line_rect(r, p, k);
+        draw_wave(painter, p, info, part, line, pps, alpha);
+        if k > 0 {
+            clip.hline(line.x_range(), line.top(), Stroke::new(1.0_f32, LINE));
+        }
+        let Some(name) = names.get(part - 1).filter(|_| line.width() > 40.0) else { continue };
+        // Con la pieza más larga que la pantalla, el nombre sigue a la vista.
+        let left = line.left().max(clip.clip_rect().left()).min(line.right() - 40.0);
+        let g = one_line(painter, name.clone(), FontId::proportional(11.0), line.right() - left - 22.0);
+        let badge = Rect::from_min_size(Pos2::new(left + 6.0, line.center().y - g.size().y / 2.0 - 1.0), g.size() + egui::vec2(10.0, 2.0));
+        clip.rect_filled(badge, 4.0, BADGE);
+        clip.galley(badge.min + egui::vec2(5.0, 1.0), g, WHITE.gamma_multiply(alpha.max(0.6)));
+    }
 }
 
 /// Agarraderas de las esquinas de arriba de una pieza (x de cada una), dentro de `r`.
@@ -170,17 +219,18 @@ fn draw_corners(painter: &egui::Painter, (cin, cout): (f32, f32), r: Rect) {
     }
 }
 
-/// Forma de onda del audio de la pieza en `ar`.
-fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, ar: Rect, pps: f32, alpha: f32) {
+/// Forma de onda de una pista de sonido de la pieza (`sound`: ver `media::Clip::sound`) en `ar`.
+fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, sound: usize, ar: Rect, pps: f32, alpha: f32) {
     let clip = painter.with_clip_rect(ar.shrink(1.0).intersect(painter.clip_rect()));
     let mid = ar.center().y;
-    let half = (ar.height() / 2.0 - 4.0).max(1.0);
+    let half = (ar.height() / 2.0 - if sound == 0 { 4.0 } else { 2.0 }).max(1.0);
+    // En una pista separada, a la izquierda va su nombre.
     let note = |text: &str| {
-        if ar.width() > 80.0 && ar.height() >= 18.0 {
+        if sound == 0 && ar.width() > 80.0 && ar.height() >= 18.0 {
             clip.text(Pos2::new(ar.left() + 8.0, mid), Align2::LEFT_CENTER, text, FontId::proportional(11.5), MUTED);
         }
     };
-    match info.and_then(|i| i.wave.as_ref()) {
+    match info.and_then(|i| i.waves.get(sound)) {
         Some(w) if !p.muted => {
             // Una barra por píxel de pantalla, alineada a la grilla (sin huecos ni rayas al arrastrar).
             // Cada barra muestra lo que cae en ese píxel: el pico, claro, y el volumen medio (RMS), más fuerte
@@ -217,17 +267,22 @@ fn draw_wave(painter: &egui::Painter, p: &Piece, info: Option<&library::Info>, a
     }
 }
 
-/// Alto de cada pista de video y de cada pista de audio cuando todas, regla incluida, miden `h`. `split` es la
-/// parte del alto que usan las de video si también hay de audio (la elige el usuario arrastrando el borde).
-fn lanes(h: f32, split: f32, nv: usize, na: usize) -> (f32, f32) {
-    let avail = (h - RULER_H - (nv + na) as f32 * LANE_GAP).max(0.0);
-    let (fv, fa) = (nv.max(1) as f32, na as f32);
-    if na == 0 {
-        return (avail / fv, 0.0);
+/// Alto de cada una de las `nv` pistas de video y de cada pista de audio (`audio`: sus renglones, ver
+/// `Track::lines`) cuando todas, regla incluida, miden `h`. `split` es la parte del alto que usan las de video si
+/// también hay de audio (la elige el usuario arrastrando el borde).
+fn lanes(h: f32, split: f32, nv: usize, audio: &[usize]) -> (f32, Vec<f32>) {
+    let avail = (h - RULER_H - (nv + audio.len()) as f32 * LANE_GAP).max(0.0);
+    let fv = nv.max(1) as f32;
+    if audio.is_empty() {
+        return (avail / fv, Vec::new());
     }
-    let min = LANE_MIN.min(avail / (fv + fa));
-    let video = (avail * split).clamp(min * fv, avail - min * fa);
-    (video / fv, (avail - video) / fa)
+    let mins: Vec<f32> = audio.iter().map(|&n| LANE_MIN.max(n as f32 * LINE_MIN)).collect();
+    let (min_v, min_a) = (LANE_MIN * fv, mins.iter().sum::<f32>());
+    // Si no entran los mínimos, se achican todos por igual.
+    let k = (avail / (min_v + min_a)).min(1.0);
+    let video = (avail * split).min(avail - min_a * k).max(min_v * k);
+    let spare = (avail - video - min_a * k) / audio.len() as f32;
+    (video / fv, mins.iter().map(|m| m * k + spare).collect())
 }
 
 /// Regla: "0:12" en los segundos enteros y "0:12.5" en los medios.
@@ -342,7 +397,11 @@ impl EditorApp {
                     }
                 });
                 ui.add_enabled_ui(has_sel, |ui| {
-                    if icon_button(ui, Glyph::Trash, "Delete", Kind::Secondary, Vec2::ZERO).on_hover_text(format!("{} ({})", "Delete the selected clip", shortcuts::short(&self.prefs.keys, Act::Delete))).clicked() {
+                    let what = match self.selected_part_name() {
+                        Some(name) => format!("Remove the {name} track from this clip"),
+                        None => "Delete the selected clip".to_string(),
+                    };
+                    if icon_button(ui, Glyph::Trash, "Delete", Kind::Secondary, Vec2::ZERO).on_hover_text(format!("{what} ({})", shortcuts::short(&self.prefs.keys, Act::Delete))).clicked() {
                         self.delete_selected();
                     }
                 });
@@ -350,6 +409,17 @@ impl EditorApp {
                     let tip = format!("{} ({})", self.link_label(), shortcuts::short(&self.prefs.keys, Act::Link));
                     if icon_only_button(ui, Glyph::Detach, Kind::Secondary, &tip).clicked() {
                         self.toggle_link();
+                    }
+                });
+                let separable = self.can_separate();
+                ui.add_enabled_ui(separable, |ui| {
+                    let tip = if separable || self.selected_audio().is_none() {
+                        format!("{} ({})", self.separate_label(), shortcuts::short(&self.prefs.keys, Act::Separate))
+                    } else {
+                        ONE_TRACK.to_string()
+                    };
+                    if icon_only_button(ui, Glyph::Lanes, Kind::Secondary, &tip).clicked() {
+                        self.toggle_separate();
                     }
                 });
                 ui.add_enabled_ui(!empty, |ui| {
@@ -421,16 +491,34 @@ impl EditorApp {
 
     /// Franja vertical de cada pista, de arriba hacia abajo, si todo (regla incluida) empieza en `top` y mide `h`.
     fn rows(&self, top: f32, h: f32) -> Vec<(usize, Rangef)> {
-        let (vh, ah) = lanes(h, self.prefs.lane_split, self.count(TrackKind::Video), self.count(TrackKind::Audio));
+        let (vh, ah) = lanes(h, self.prefs.lane_split, self.count(TrackKind::Video), &self.audio_lines());
+        let mut ah = ah.into_iter();
         let mut y = top + RULER_H;
         self.display_order()
             .into_iter()
             .map(|ti| {
-                let rh = if self.tracks[ti].kind == TrackKind::Video { vh } else { ah };
+                let rh = if self.tracks[ti].kind == TrackKind::Video { vh } else { ah.next().unwrap_or(0.0) };
                 y += LANE_GAP + rh;
                 (ti, Rangef::new(y - rh, y))
             })
             .collect()
+    }
+
+    /// Los renglones de cada pista de audio.
+    fn audio_lines(&self) -> Vec<usize> {
+        self.tracks.iter().filter(|t| t.kind == TrackKind::Audio).map(|t| t.lines()).collect()
+    }
+
+    /// Elige lo que se tocó a la altura `y` de una pieza: ella o, si tiene el sonido separado, esa pista.
+    fn select_at(&mut self, (ti, i): (usize, usize), rows: &[(usize, Rangef)], y: f32) {
+        let p = &self.tracks[ti].clips[i];
+        self.part = rows.iter().find(|r| r.0 == ti).and_then(|r| part_at(p, r.1, y));
+        self.selected = Some(p.id);
+    }
+
+    /// El nombre de la pista de sonido elegida, si hay una.
+    pub(super) fn selected_part_name(&self) -> Option<String> {
+        self.selected_part().map(|((ti, i), part)| self.part_name(&self.tracks[ti].clips[i].path, part))
     }
 
     /// Clic derecho sobre un clip (ya elegido): lo que se le puede hacer, con sus atajos. `fades`: los fundidos
@@ -513,8 +601,21 @@ impl EditorApp {
         if self.can_link() {
             item(ui, Act::Link, self.link_label(), true, "");
         }
+        if self.selected_audio().is_some() && !p.still() {
+            item(ui, Act::Separate, self.separate_label(), self.can_separate(), ONE_TRACK);
+        }
         ui.separator();
-        item(ui, Act::Delete, "Delete", true, "");
+        match self.selected_part_name() {
+            Some(name) => {
+                item(ui, Act::Delete, &format!("Remove the {name} track"), true, "");
+                if ui.button("Delete clip").clicked() {
+                    self.part = None;
+                    self.delete_selected();
+                    ui.close_menu();
+                }
+            }
+            None => item(ui, Act::Delete, "Delete", true, ""),
+        }
         if let Some(act) = run {
             self.run_action(act);
         }
@@ -754,8 +855,8 @@ impl EditorApp {
             if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged()) {
                 let avail = (rect.height() - RULER_H - (nv + na) as f32 * LANE_GAP).max(1.0);
                 let video = p.y - ruler.bottom() - nv as f32 * LANE_GAP - LANE_GAP / 2.0;
-                let (v, a) = lanes(rect.height(), video / avail, nv, na);
-                self.prefs.lane_split = v * nv as f32 / (v * nv as f32 + a * na as f32).max(1.0);
+                let (v, a) = lanes(rect.height(), video / avail, nv, &self.audio_lines());
+                self.prefs.lane_split = v * nv as f32 / (v * nv as f32 + a.iter().sum::<f32>()).max(1.0);
                 rows = self.rows(rect.top(), rect.height());
             }
             if r.drag_stopped() {
@@ -851,7 +952,7 @@ impl EditorApp {
                 None => Drag::Scrub,
             };
             if let Some((ti, i, _)) = hit(press.x, press.y) {
-                self.selected = Some(self.tracks[ti].clips[i].id);
+                self.select_at((ti, i), &rows, press.y);
             }
         }
         if resp.is_pointer_button_down_on() {
@@ -989,7 +1090,7 @@ impl EditorApp {
                 Some(h) if ruler.contains(h) => Menu::Ruler(xt(h.x).clamp(0, self.total())),
                 Some(h) => match hit(h.x, h.y) {
                     Some((ti, i, _)) => {
-                        self.selected = Some(self.tracks[ti].clips[i].id);
+                        self.select_at((ti, i), &rows, h.y);
                         Menu::Clip { fades: self.fade_at(&rows, &xs, h.x, h.y, xt(h.x)) }
                     }
                     None => Menu::None,
@@ -1029,7 +1130,7 @@ impl EditorApp {
         if resp.clicked() {
             if let Some(h) = pointer {
                 match hit(h.x, h.y) {
-                    Some((ti, i, _)) => self.selected = Some(self.tracks[ti].clips[i].id),
+                    Some((ti, i, _)) => self.select_at((ti, i), &rows, h.y),
                     None if !ruler.contains(h) => self.selected = None,
                     None => {}
                 }
@@ -1077,6 +1178,8 @@ impl EditorApp {
         let mut info = info.lock().unwrap();
         // Miniaturas de la tira que se ven y todavía no llegaron, por archivo.
         let mut missing: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        let part = self.selected_part().map(|((ti, i), part)| (self.tracks[ti].clips[i].id, part));
+        let part_of = |p: &Piece| part.filter(|x| x.0 == p.id).map(|x| x.1);
         let moving = if let Drag::Move { id, .. } = self.drag { self.group(id) } else { Vec::new() };
         for (ti, t) in self.tracks.iter().enumerate() {
             let Some(yr) = row_of(ti) else { continue };
@@ -1087,7 +1190,7 @@ impl EditorApp {
             let overlaps = t.overlaps();
             for (i, (p, &x)) in t.clips.iter().zip(&xs[ti]).enumerate() {
                 if !moving.contains(&(ti, i)) {
-                    let m = draw_piece(&painter, p, info.get(&p.path), x, row, video, pps, self.is_selected(p), alpha, overlaps[i]);
+                    let m = draw_piece(&painter, p, info.get(&p.path), x, row, video, pps, self.is_selected(p), part_of(p), alpha, overlaps[i]);
                     missing.entry(p.path.clone()).or_default().extend(m);
                 }
             }
@@ -1144,7 +1247,7 @@ impl EditorApp {
                     painter.rect_filled(Rect::from_center_size(Pos2::new(bar_x - 1.0, row.center().y), egui::vec2(3.0, row.height() + 6.0)), 1.5, WHITE);
                 }
                 let video = self.tracks[dest].kind == TrackKind::Video;
-                let m = draw_piece(&painter, p, info.get(&p.path), (a, b), row.translate(egui::vec2(0.0, -4.0)), video, pps, true, 0.75, self.tracks[tj].overlaps()[j]);
+                let m = draw_piece(&painter, p, info.get(&p.path), (a, b), row.translate(egui::vec2(0.0, -4.0)), video, pps, true, None, 0.75, self.tracks[tj].overlaps()[j]);
                 missing.entry(p.path.clone()).or_default().extend(m);
             }
         }

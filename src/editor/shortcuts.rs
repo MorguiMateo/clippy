@@ -38,6 +38,7 @@ pub enum Act {
     Marker,
     MuteClip,
     Link,
+    Separate,
     Magnet,
     Undo,
     Redo,
@@ -50,7 +51,7 @@ pub enum Act {
     Shortcuts,
 }
 
-pub const ALL: [Act; 24] = [
+pub const ALL: [Act; 25] = [
     Act::PlayPause,
     Act::PrevFrame,
     Act::NextFrame,
@@ -65,6 +66,7 @@ pub const ALL: [Act; 24] = [
     Act::Marker,
     Act::MuteClip,
     Act::Link,
+    Act::Separate,
     Act::Magnet,
     Act::Undo,
     Act::Redo,
@@ -94,7 +96,7 @@ fn k(key: &str, ctrl: bool, shift: bool) -> Combo {
 impl Act {
     /// Cambia las piezas de la línea de tiempo (sus posiciones o su cantidad).
     pub fn edits_timeline(self) -> bool {
-        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::Undo | Act::Redo)
+        matches!(self, Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::MuteClip | Act::Link | Act::Separate | Act::Undo | Act::Redo)
     }
 
     /// Lo que se puede hacer en pantalla completa: moverse por el video (y salir).
@@ -118,6 +120,7 @@ impl Act {
             Act::Marker => "marker",
             Act::MuteClip => "mute_clip",
             Act::Link => "link_audio",
+            Act::Separate => "separate_audio",
             Act::Magnet => "magnet",
             Act::Undo => "undo",
             Act::Redo => "redo",
@@ -142,11 +145,12 @@ impl Act {
             Act::ToEnd => "Go to end",
             Act::Split => "Split at playhead",
             Act::Duplicate => "Duplicate clip",
-            Act::Delete => "Delete clip",
+            Act::Delete => "Delete clip or audio track",
             Act::Freeze => "Freeze frame at playhead",
             Act::Marker => "Add or remove a marker",
             Act::MuteClip => "Mute or unmute the clip",
             Act::Link => "Unlink or link audio and video",
+            Act::Separate => "Separate or join audio tracks",
             Act::Magnet => "Magnet: snap clips together",
             Act::Undo => "Undo",
             Act::Redo => "Redo",
@@ -163,7 +167,7 @@ impl Act {
     pub fn group(self) -> &'static str {
         groups()[match self {
             Act::PlayPause | Act::PrevFrame | Act::NextFrame | Act::Back | Act::Forward | Act::ToStart | Act::ToEnd => 0,
-            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::Magnet | Act::Undo | Act::Redo => 1,
+            Act::Split | Act::Duplicate | Act::Delete | Act::Freeze | Act::Marker | Act::MuteClip | Act::Link | Act::Separate | Act::Magnet | Act::Undo | Act::Redo => 1,
             Act::ZoomIn | Act::ZoomOut | Act::ZoomFit | Act::Fullscreen => 2,
             Act::Import | Act::Export | Act::Shortcuts => 3,
         }]
@@ -185,6 +189,7 @@ impl Act {
             Act::Marker => k("M", false, false),
             Act::MuteClip => k("M", false, true),
             Act::Link => k("L", true, false),
+            Act::Separate => k("L", true, true),
             Act::Magnet => k("N", false, false),
             Act::Undo => k("Z", true, false),
             Act::Redo => k("Y", true, false),
